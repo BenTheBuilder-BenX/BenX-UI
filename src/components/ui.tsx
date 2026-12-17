@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { t as translateUI } from '../lib/i18n';
 import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { AlertTriangle, Check, ChevronDown, Loader2, X, type LucideIcon } from 'lucide-react';
@@ -22,27 +23,26 @@ export function Modal({ title, description, children, onClose, wide, footer }: {
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const first = ref.current?.querySelector<HTMLElement>('input, select, textarea, button');
-    first?.focus();
+    first?.focus({ preventScroll: true });
     const handler = (event: KeyboardEvent) => {
       if (Array.from(document.querySelectorAll('[role="dialog"]')).at(-1) !== ref.current) return;
       if (event.key === 'Escape') closeRef.current();
       if (event.key === 'Tab') {
-        const focusable = Array.from(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]') ?? []);
+        const focusable = Array.from(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, a[href], [tabindex="0"]') ?? []).filter(el => el.getClientRects().length);
         const first = focusable[0], last = focusable.at(-1);
         if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
         if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
       }
     };
     document.addEventListener('keydown', handler);
-    const oldOverflow = document.body.style.overflow; document.body.style.overflow = 'hidden';
-    return () => { document.removeEventListener('keydown', handler); document.body.style.overflow = oldOverflow; previous?.focus(); };
+    return () => { document.removeEventListener('keydown', handler); previous?.focus({ preventScroll: true }); };
   }, []);
-  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
+  return createPortal(<div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
     <div className={`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={translateUI(title)} ref={ref}>
       <div className="modal-head"><div><h2>{translateUI(title)}</h2>{description && <p>{translateUI(description)}</p>}</div><IconButton icon={X} label={translateUI("Close dialog")} onClick={onClose} /></div>
       <div className="modal-content">{typeof children === 'string' ? translateUI(children) : children}</div>{footer && <div className="modal-footer">{footer}</div>}
     </div>
-  </div>;
+  </div>, document.body);
 }
 export function Field({ label, hint, children, className = '', group = false }: { label: string; hint?: string; children: ReactNode; className?: string; group?: boolean }) {
   const Tag = group ? 'div' : 'label';

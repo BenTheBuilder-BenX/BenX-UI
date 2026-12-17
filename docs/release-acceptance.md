@@ -25,4 +25,4 @@ Local checks and real acceptance have different meanings. There is no automatic 
 
 Outbound mode is new in this candidate and is not VPS-accepted merely because unit tests pass. It uses three-second idle polling and a 25-second response deadline; a slow or claimed command can have an uncertain outcome. Check actual state before retrying. It does not promise exactly-once distributed execution or zero latency.
 
-Known incomplete capabilities: standalone sing-box/Hysteria 2 provisioning; general native IP/HWID enforcement; native first-use/quota enforcement for unmetered cores; arbitrary third-party panel import; automatic outbound logical-ID replacement; automatic MasterDNS delegation; full OS/network cloning. These must stay explicit rather than appearing as completed features.
+Known incomplete capabilities: standalone sing-box/Hysteria 2 provisioning; general native IP/HWID enforcement; native first-use/quota enforcement for unmetered cores; arbitrary third-party panel import; automatic MasterDNS delegation; full OS/network cloning. These must stay explicit rather than appearing as completed features.

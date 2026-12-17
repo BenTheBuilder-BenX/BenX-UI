@@ -7,7 +7,7 @@ import { operationMode } from './operation-mode';
 import { callRemoteJson, type StoredServer } from './remote';
 import { decrypt, encrypt, HttpError, readJson } from './security';
 
-export interface ManagedRow { server_id: string; revision: number; document: string; applied_revision: number; phase: string; error: string; updated_at: number; checked_at: number; checkpoint_at?: number; requested_revision?: number; lease: string | null; lease_until: number; bound: number }
+export interface ManagedRow { server_id: string; revision: number; document: string; applied_revision: number; phase: string; error: string; updated_at: number; checked_at: number; checkpoint_at?: number; restore_revision?: number; requested_revision?: number; lease: string | null; lease_until: number; bound: number }
 export async function managedRow(env: Env, id: string) { return env.DB.prepare('SELECT * FROM managed_state WHERE server_id=?').bind(id).first<ManagedRow>(); }
 export async function savedDocument(env: Env, row: ManagedRow) { return decrypt<ManagedDocument>(row.document, env.ENCRYPTION_KEY); }
 export async function createManaged(env: Env, id: string, document: ManagedDocument, bound = 1) {
@@ -18,7 +18,7 @@ export async function createManaged(env: Env, id: string, document: ManagedDocum
     env.DB.prepare('INSERT INTO server_policy(server_id,revision,data,updated_at) VALUES(?,?,?,?) ON CONFLICT(server_id) DO UPDATE SET revision=excluded.revision,data=excluded.data,updated_at=excluded.updated_at').bind(id, document.policy.revision, JSON.stringify(document.policy), now),
   ]);
 }
-export async function saveManaged(env: Env, row: ManagedRow, document: ManagedDocument) {
+export async function saveManaged(env: Env, row: ManagedRow, document: ManagedDocument, copyLease = '', restore = false, copySource?: ManagedRow) {
   const manual = await operationMode(env) === 'manual';
   if (manual && row.bound && Number(row.requested_revision || 0) > row.applied_revision && row.phase !== 'failed') throw new HttpError(409, 'Wait for the submitted job to finish before saving another batch. Refresh synchronization status.');
   const secret = await encrypt(validateDocument(document), env.ENCRYPTION_KEY), now = Date.now();
@@ -26,10 +26,13 @@ export async function saveManaged(env: Env, row: ManagedRow, document: ManagedDo
   const committed = 'SELECT 1 FROM managed_state WHERE server_id=? AND revision=? AND document=?';
   const guard = [row.server_id, revision, secret];
   const [updated] = await env.DB.batch([
-    env.DB.prepare(`UPDATE managed_state SET document=?, revision=revision+1, phase='pending', requested_revision=applied_revision, error='', updated_at=?
+    env.DB.prepare(`UPDATE managed_state SET document=?, revision=revision+1, restore_revision=CASE WHEN ?=1 THEN revision+1 ELSE 0 END, phase='pending', requested_revision=applied_revision, error='', updated_at=?
       WHERE server_id=? AND revision=? AND document=? AND (lease_until<? OR lease LIKE 'sync:%')
-      AND (?=0 OR bound=0 OR requested_revision<=applied_revision OR phase='failed')`)
-      .bind(secret, now, row.server_id, row.revision, row.document, now, Number(manual)),
+      AND (?=0 OR bound=0 OR requested_revision<=applied_revision OR phase='failed')
+      AND NOT EXISTS(SELECT 1 FROM standby_copies WHERE target_id=managed_state.server_id AND enabled=1 AND mode!='cold' AND COALESCE(lease,'-')!=?)
+      AND (?='' OR EXISTS(SELECT 1 FROM standby_copies WHERE target_id=managed_state.server_id AND enabled=1 AND lease=? AND lease_until>?))
+      AND (?='' OR EXISTS(SELECT 1 FROM managed_state AS primary_state WHERE primary_state.server_id=? AND primary_state.revision=? AND primary_state.document=?))`)
+      .bind(secret, Number(restore), now, row.server_id, row.revision, row.document, now, Number(manual), copyLease, copyLease, copyLease, now, copySource?.server_id || '', copySource?.server_id || '', copySource?.revision || 0, copySource?.document || ''),
     env.DB.prepare(`INSERT INTO managed_versions(server_id,revision,document,created_at)
       SELECT server_id,revision,document,updated_at FROM managed_state WHERE server_id=? AND revision=? AND document=?`).bind(...guard),
     env.DB.prepare(`DELETE FROM managed_versions WHERE server_id=? AND revision<? AND EXISTS(${committed})`).bind(row.server_id, revision - 19, ...guard),
@@ -283,7 +286,9 @@ export async function managedRequest(env: Env, server: StoredServer, input: Remo
   }
   let next: ReturnType<typeof reduceDocument>;
   try {
-    const normalized = document.mode === 'native' && /^\/panel\/api\/inbounds\/(add|update\/\d+)$/.test(input.path) && input.method === 'POST' ? { ...input, body: withDefaultPublicHost(parseObject(input.body), server.url) } : input;
+    const inbound = parseObject(input.body);
+    if (server.public_host && !parseObject(inbound.settings).publicHost && !['masterdnsvpn', 'dns-resolver'].includes(String(inbound.protocol)) && !inbound.excludeFromSub && !['127.0.0.1', '::1'].includes(String(inbound.listen)) && /^\/panel\/api\/inbounds\/(add|update\/\d+)$/.test(input.path)) inbound.settings = { ...parseObject(inbound.settings), publicHost: server.public_host };
+    const normalized = document.mode === 'native' && /^\/panel\/api\/inbounds\/(add|update\/\d+)$/.test(input.path) && input.method === 'POST' ? { ...input, body: withDefaultPublicHost(inbound, server.url) } : input;
     next = managedPanelCollectionMutation(document, normalized) || reduceDocument(document, normalized);
     if (next.document.mode === 'panel') cleanPanelCollections(next.document);
   } catch (e) { throw new HttpError(400, (e as Error).message); }
@@ -294,7 +299,8 @@ export async function managedRequest(env: Env, server: StoredServer, input: Remo
 // Bot provisioning uses the same intent store. Delivery waits for the applied revision.
 export async function provisioningRequest(server: StoredServer, env: Env, input: RemoteRequest): Promise<unknown> {
   const row = await managedRow(env, server.id);
-  if (!row) return callRemoteJson(server, env, input);
+  if (!row && server.kind !== 'server') return callRemoteJson(server, env, input);
+  if (!row && !isManagedMutation(input)) return callRemoteJson(server, env, input);
   const saved = await managedRequest(env, server, input);
   if (saved && (isManagedMutation(input) || isManagedPanelCollectionMutation(input))) {
     await reconcileServer(env, server, undefined, true);
@@ -302,7 +308,7 @@ export async function provisioningRequest(server: StoredServer, env: Env, input:
     if (current?.phase !== 'synced' || current.applied_revision !== current.revision) throw new HttpError(502, 'The configuration is saved, but the server has not confirmed it yet. Delivery will retry automatically.');
   }
   if (saved) return saved.obj;
-  const d = await savedDocument(env, row);
+  const d = await savedDocument(env, row || await adoptServer(env, server));
   if (isUnsupportedPanelMutation(input)) throw new HttpError(409, 'This operation cannot bypass the saved configuration.');
   const result = await callRemoteJson(server, env, d.mode === 'panel' ? translatePanelRequest(d, server.id, input) : input);
   return d.mode === 'panel' ? translatePanelResponse(d, server.id, input, result) : result;
@@ -575,7 +581,26 @@ async function persistCheckpoint(env: Env, row: ManagedRow, lease: string, docum
     env.DB.prepare(`UPDATE managed_versions SET document=? WHERE server_id=? AND revision=? AND ${guard}`).bind(secret, row.server_id, row.revision, ...values),
   ]);
 }
-export async function reconcileServer(env: Env, server: StoredServer, target?: StoredServer, explicit = false) {
+function verifyRestoredInventory(expected: ManagedDocument, actual: ManagedDocument) {
+  const inbounds = new Map(actual.state.inbounds.map(i => [Number(i.id), i]));
+  const mismatch = expected.state.inbounds.some(i => {
+    const found = inbounds.get(Number(i.id));
+    return !found || found.protocol !== i.protocol || Number(found.port) !== Number(i.port) || (found.enable !== false) !== (i.enable !== false);
+  });
+  if (actual.mode !== 'native' || inbounds.size !== expected.state.inbounds.length || mismatch) throw new HttpError(409, 'The replacement has not confirmed every saved listener. Check its configuration and retry.');
+  const clients = Object.entries(expected.state.clients);
+  const fields = ['id', 'password', 'subId', 'privateKey', 'publicKey', 'firstUseId'];
+  const missing = clients.some(([email, wanted]) => {
+    const found = actual.state.clients[email];
+    return !found || (found.enable !== false) !== (wanted.enable !== false)
+      || fields.some(k => wanted[k] && wanted[k] !== found[k])
+      || ['totalGB', 'expiryTime'].some(k => Number(found[k] || 0) !== Number(wanted[k] || 0))
+      || stable([...(wanted.inboundIds as number[])].sort()) !== stable([...(found.inboundIds as number[])].sort());
+  });
+  if (clients.length !== Object.keys(actual.state.clients).length || missing) throw new HttpError(409, 'The replacement has not confirmed every customer, credential, limit and inbound attachment. The original profile is unchanged.');
+}
+export interface RestoreStage { previousHost: string; document?: ManagedDocument; error?: string }
+export async function reconcileServer(env: Env, server: StoredServer, target?: StoredServer, explicit = false, stage?: RestoreStage) {
   const row = await managedRow(env, server.id);
   if (!row || !row.bound && !target || !server.enabled && !target) return false;
   const mode = await operationMode(env);
@@ -601,13 +626,14 @@ export async function reconcileServer(env: Env, server: StoredServer, target?: S
     const document = await savedDocument(env, row);
     if (target) {
       const origin = new URL(server.url).hostname === 'unconnected.invalid' ? String(document.runtime._benxOriginURL || server.url) : server.url;
-      const before = new URL(origin).hostname.replace(/^\[|\]$/g, ''), after = new URL(destination.url).protocol === 'agent:' ? before : new URL(destination.url).hostname.replace(/^\[|\]$/g, '');
+      const before = stage?.previousHost || server.public_host || new URL(origin).hostname.replace(/^\[|\]$/g, '');
+      const after = destination.public_host || (new URL(destination.url).protocol === 'agent:' ? before : new URL(destination.url).hostname.replace(/^\[|\]$/g, ''));
       if (document.setup.certificate.ip === before) document.setup.certificate.ip = after;
       // Explicit domains stay intact; values tied to the old VPS address follow its replacement.
       for (const inbound of document.state.inbounds) {
         for (const key of ['listen', 'address']) if (inbound[key] === before) inbound[key] = after;
         const settings = parseObject(inbound.settings);
-        if (settings.publicHost === before) inbound.settings = { ...settings, publicHost: after };
+        if (settings.publicHost === before || destination.public_host && !settings.publicHost && document.mode === 'native' && !inbound.excludeFromSub && !['127.0.0.1', '::1'].includes(String(inbound.listen))) inbound.settings = { ...settings, publicHost: after };
       }
     }
     let phase = 'applying', applied = row.applied_revision;
@@ -617,6 +643,7 @@ export async function reconcileServer(env: Env, server: StoredServer, target?: S
       const job = parseObject(status.job);
       if (status.serverId === server.id && status.revision === row.revision && job.state === 'succeeded' && !status.drift) {
         const checkpoint = await remoteDocument(env, destination);
+        if (stage || row.restore_revision === row.revision) verifyRestoredInventory(document, checkpoint);
         // Only after this exact revision was verified: retain generated keys/PKI and traffic checkpoints.
         document.assets = checkpoint.assets; document.runtime = checkpoint.runtime;
         for (const i of document.state.inbounds) {
@@ -631,57 +658,92 @@ export async function reconcileServer(env: Env, server: StoredServer, target?: S
           }
         }
         for (const [email, c] of Object.entries(document.state.clients)) { const actual = checkpoint.state.clients[email]; for (const k of ['privateKey', 'publicKey']) if (actual?.[k] && !c[k]) c[k] = actual[k]; }
-        await persistCheckpoint(env, row, lease, document, destination);
+        if (!stage) await persistCheckpoint(env, row, lease, document, destination);
         phase = 'synced'; applied = row.revision;
       } else if (job.state === 'running' || job.state === 'queued') phase = 'applying';
       else if (status.serverId === server.id && status.revision === row.revision && job.state === 'failed' && (!Number(job.createdAt) || Date.now() - Number(job.createdAt) < 60000)) {
         throw new HttpError(409, 'The server rejected this saved configuration and restored its previous listeners. Review the configuration before retrying.');
       }
-      else { await callRemoteJson(destination, env, { path: '/benx/v1/control/apply', method: 'POST', body: { serverId: server.id, revision: row.revision, document, replacement: Boolean(target), repair: Boolean(status.drift) } }); }
+      else { await callRemoteJson(destination, env, { path: '/benx/v1/control/apply', method: 'POST', body: { serverId: server.id, revision: row.revision, document, replacement: Boolean(target) || row.restore_revision === row.revision && row.applied_revision !== row.revision, repair: Boolean(status.drift) } }); }
     } else {
       if (destination.kind === 'server') throw new HttpError(409, 'A 3X-UI profile must restore into the managed 3X-UI workspace.');
       await applyPanel(env, destination, document); phase = 'synced'; applied = row.revision;
-      await persistCheckpoint(env, row, lease, document, destination);
+      if (!stage) await persistCheckpoint(env, row, lease, document, destination);
+    }
+    if (stage && target) {
+      // Only cutover may commit a candidate's addresses, credentials and accounting.
+      if (phase !== 'synced' || !await env.DB.prepare('SELECT server_id FROM managed_state WHERE server_id=? AND revision=? AND lease=? AND lease_until>?').bind(server.id, row.revision, lease, Date.now()).first()) return false;
+      stage.document = validateDocument(document);
+      return true;
     }
     const confirmed = await env.DB.prepare('UPDATE managed_state SET phase=?,applied_revision=?,error=?,checked_at=? WHERE server_id=? AND revision=? AND lease=? AND lease_until>? AND EXISTS(SELECT 1 FROM servers WHERE id=? AND url=? AND credentials=?) RETURNING server_id').bind(phase, applied, '', Date.now(), server.id, row.revision, lease, Date.now(), destination.id, destination.url, destination.credentials).first();
     return Boolean(confirmed) && phase === 'synced' && applied === row.revision;
   } catch (e) {
     // Remote error text can contain vendor excerpts/secrets. Expose a fixed operator message only.
     const error = e instanceof HttpError && e.status === 409 ? e.message : 'Server has not confirmed the saved configuration. Check its connection, installed adapters and Synchronization details, then retry.';
+    if (stage && target) { stage.error = error; return false; }
     await env.DB.prepare("UPDATE managed_state SET phase='failed',error=?,checked_at=? WHERE server_id=? AND revision=? AND lease=?").bind(error, Date.now(), server.id, row.revision, lease).run();
     return false;
   } finally { await env.DB.prepare('UPDATE managed_state SET lease=NULL,lease_until=0 WHERE server_id=? AND lease=?').bind(server.id, lease).run(); }
+}
+function inventory(d: ManagedDocument) {
+  return { users: Object.keys(d.state.clients).length, inbounds: d.state.inbounds.length, assets: Object.keys(d.assets).length, mode: d.mode,
+    hosts: [...new Set(d.state.inbounds.map(i => String(parseObject(i.settings).publicHost || '')).filter(Boolean))] };
 }
 export async function controlRoute(request: Request, env: Env, server: StoredServer, ctx: ExecutionContext) {
   if (request.method === 'GET' && new URL(request.url).searchParams.get('summary') === '1') {
     const row = await env.DB.prepare('SELECT revision,applied_revision,requested_revision,phase,error,bound,updated_at,checked_at,warning FROM managed_state WHERE server_id=?').bind(server.id).first<ManagedRow>();
     if (row?.bound && server.enabled && Date.now() - row.checked_at > (row.phase === 'synced' ? 300000 : 15000) && (await operationMode(env) === 'automatic' || Number(row.requested_revision || 0) >= row.revision && row.phase !== 'synced')) ctx.waitUntil(reconcileServer(env, server));
-    return Response.json(row ? { ...row, replacement: await env.DB.prepare('SELECT candidate_id,state,error FROM replacements WHERE server_id=?').bind(server.id).first() } : null, { headers: { 'Cache-Control': 'no-store' } });
+    return Response.json(row ? { ...row, replacement: await env.DB.prepare("SELECT r.candidate_id,r.state,r.error,s.public_host,CASE WHEN s.url LIKE 'agent://%' THEN 1 ELSE 0 END AS outbound FROM replacements r JOIN servers s ON s.id=r.candidate_id WHERE r.server_id=?").bind(server.id).first() } : null, { headers: { 'Cache-Control': 'no-store' } });
   }
   let row = await managedRow(env, server.id);
   if (request.method === 'GET') {
     if (!row) return Response.json(null);
     if (row.bound && server.enabled && Date.now() - row.checked_at > (row.phase === 'synced' ? 300000 : 15000) && (await operationMode(env) === 'automatic' || Number(row.requested_revision || 0) >= row.revision && row.phase !== 'synced')) ctx.waitUntil(reconcileServer(env, server));
     const document = await savedDocument(env, row);
-    return Response.json({ revision: row.revision, requested_revision: row.requested_revision, applied_revision: row.applied_revision, phase: row.phase, error: row.error, bound: row.bound, updated_at: row.updated_at, checked_at: row.checked_at, setup: document.setup, warning: document.runtime.certificateRenewalPending ? 'Certificate restored. Point DNS to the new VPS, then issue its domain certificate in Server setup to enable renewal.' : '', replacement: await env.DB.prepare('SELECT candidate_id,state,error FROM replacements WHERE server_id=?').bind(server.id).first() });
+    return Response.json({ revision: row.revision, requested_revision: row.requested_revision, applied_revision: row.applied_revision, phase: row.phase, error: row.error, bound: row.bound, updated_at: row.updated_at, checked_at: row.checked_at, checkpoint_at: row.checkpoint_at, inventory: inventory(document), retirement: await env.DB.prepare("SELECT state,error FROM retired_servers WHERE server_id=? AND state='pending' ORDER BY updated_at DESC LIMIT 1").bind(server.id).first(), setup: document.setup, warning: document.runtime.certificateRenewalPending ? 'Certificate restored. Point DNS to the new VPS, then issue its domain certificate in Server setup to enable renewal.' : '', replacement: await env.DB.prepare("SELECT r.candidate_id,r.state,r.error,s.public_host,CASE WHEN s.url LIKE 'agent://%' THEN 1 ELSE 0 END AS outbound FROM replacements r JOIN servers s ON s.id=r.candidate_id WHERE r.server_id=?").bind(server.id).first() });
   }
   if (request.method !== 'POST') throw new HttpError(405, 'Method not allowed.');
-  const input = await readJson<{ action: string; sourceId?: string; revision?: number; document?: ManagedDocument }>(request);
+  const input = await readJson<{ action: string; sourceId?: string; revision?: number; document?: ManagedDocument; previewId?: string }>(request);
   if (input.action === 'export') {
     if (!row) throw new HttpError(404, 'Import this server into BenX-UI first.');
     const exported = await savedDocument(env, row); if (new URL(server.url).hostname !== 'unconnected.invalid' || !exported.runtime._benxOriginURL) exported.runtime._benxOriginURL = server.url;
     return Response.json(exported, { headers: { 'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="benx-server-profile.json"' } });
   }
-  if (input.action === 'import') {
+  if (input.action === 'import' || input.action === 'preview') {
     if (row && input.revision !== row.revision) throw new HttpError(409, 'Refresh the saved revision before replacing it with imported data.');
     const source = input.sourceId ? await env.DB.prepare('SELECT * FROM servers WHERE id=?').bind(input.sourceId).first<StoredServer>() : server;
-    if (!source) throw new HttpError(404, 'Import source not found.');
-    const sourceRow = input.sourceId ? await managedRow(env, source.id) : null;
-    let d = input.document ? validateDocument(input.document) : sourceRow ? await savedDocument(env, sourceRow) : await remoteDocument(env, source);
-    const origin = input.document ? String(d.runtime._benxOriginURL || '') : input.sourceId ? source.url : '';
-    if (origin && origin !== server.url) d = portableCopy(d, origin, server.url, false);
+    if (!source || source.is_candidate) throw new HttpError(404, 'Import source not found.');
+    if (server.version === 'v2') throw new HttpError(409, 'Choose a 3X-UI 3.x destination and select this 2.x panel as the import source.');
+    if (input.sourceId && ((server.kind === 'server') !== (source.kind === 'server') || source.version !== server.version && source.version !== 'v2')) throw new HttpError(409, 'Choose a compatible source workspace and API version.');
+    let d: ManagedDocument;
+    if (input.action === 'import' && input.previewId) {
+      const reviewed = await env.DB.prepare('SELECT document FROM import_previews WHERE server_id=? AND source_id=? AND id=? AND revision=? AND expires_at>?')
+        .bind(server.id, source.id, input.previewId, row?.revision || 0, Date.now()).first<{ document: string }>();
+      if (!reviewed) throw new HttpError(409, 'The import preview expired or changed. Review it again.');
+      d = validateDocument(await decrypt<ManagedDocument>(reviewed.document, env.ENCRYPTION_KEY));
+    } else {
+      const sourceRow = input.sourceId ? await managedRow(env, source.id) : null;
+      d = input.document ? validateDocument(input.document) : sourceRow ? await savedDocument(env, sourceRow) : await remoteDocument(env, source);
+      if (!input.sourceId && !input.document) {
+        const policy = await env.DB.prepare('SELECT data FROM server_policy WHERE server_id=?').bind(server.id).first<{ data: string }>();
+        if (policy) d.policy = validatePolicy(JSON.parse(policy.data));
+      }
+      const origin = input.document ? String(d.runtime._benxOriginURL || '') : input.sourceId ? source.url : '';
+      if (origin && origin !== server.url) d = portableCopy(d, origin, server.url, false);
+    }
     if (server.kind === 'server' && d.mode === 'panel') throw new HttpError(409, 'Import this 3X-UI profile into a 3X-UI workspace to preserve its full protocol/accounting options.');
+    if (server.kind !== 'server' && d.mode !== 'panel') throw new HttpError(409, 'Choose a compatible source workspace and API version.');
+    if (input.action === 'preview') {
+      const current = row ? await savedDocument(env, row) : input.sourceId || input.document ? await remoteDocument(env, server) : d;
+      const previewId = crypto.randomUUID();
+      await env.DB.prepare(`INSERT INTO import_previews(server_id,source_id,id,revision,document,expires_at) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(server_id) DO UPDATE SET source_id=excluded.source_id,id=excluded.id,revision=excluded.revision,document=excluded.document,expires_at=excluded.expires_at`)
+        .bind(server.id, source.id, previewId, row?.revision || 0, await encrypt(d, env.ENCRYPTION_KEY), Date.now() + 600000).run();
+      return Response.json({ previewId, incoming: inventory(d), current: inventory(current) });
+    }
     if (row) await saveManaged(env, row, d); else await createManaged(env, server.id, d);
+    if (input.previewId) await env.DB.prepare('DELETE FROM import_previews WHERE id=? AND server_id=?').bind(input.previewId, server.id).run();
     row = (await managedRow(env, server.id))!;
   } else if (input.action === 'save') {
     if (!row || input.revision !== row.revision || !input.document) throw new HttpError(409, 'Supply the current revision and a complete profile.');

@@ -21,6 +21,12 @@ beforeEach(() => { db = new DatabaseSync(':memory:'); for (const file of readdir
 afterEach(() => { vi.restoreAllMocks(); db.close(); });
 
 describe('Outbound agent trust and durable commands', () => {
+  it('keeps the public tunnel address separate from the management identity', async () => {
+    const enroll = (publicHost: string) => enrollmentRoute(new Request('https://panel.example.com/api/enrollments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Edge', publicHost }) }), env);
+    await expect(enroll('agent://internal/')).rejects.toMatchObject({ status: 400 });
+    const data = await (await enroll('edge.example.com')).json() as { id: string };
+    expect(db.prepare('SELECT url,public_host FROM servers WHERE id=?').get(data.id)).toMatchObject({ public_host: 'edge.example.com', url: 'agent://' + data.id + '/' });
+  });
   it('parses the complete installer as shell without running it', () => {
     const shell = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : '/bin/bash';
     if (!existsSync(shell)) return;

@@ -1,7 +1,7 @@
 export type JsonObject = Record<string, unknown>;
 export type ApiVersion = 'v2' | 'v3';
 export interface Server {
-  id: string; name: string; url: string; version: ApiVersion; kind: 'panel' | 'gateway' | 'server';
+  id: string; name: string; url: string; public_host?: string; is_candidate?: number; replica_of?: string; version: ApiVersion; kind: 'panel' | 'gateway' | 'server';
   auth: 'token' | 'password'; location: string; subscription_url: string;
   enabled: number; created_at: number; online?: number; latency?: number; last_checked?: number;
   parent_id?: string | null;

@@ -1,4 +1,28 @@
-export interface StoreProduct { id: string; name: string; description: string; serverId: string; serviceId: string; price: number; transferPrice?: number; enabled: boolean }
+import type { ServicePlan } from './policy';
+
+// Keep the first group in the original fields so existing shops and unpaid invoices still work.
+export interface StoreTarget { serverId: string; serviceId: string; inboundIds?: number[] }
+export interface StoreProduct extends StoreTarget { id: string; name: string; description: string; price: number; transferPrice?: number; enabled: boolean; additionalTargets?: StoreTarget[] }
+export const maxBundleServers = 8;
+export function bundleTargets({ serverId, serviceId, inboundIds, additionalTargets = [] }: StoreProduct): StoreTarget[] {
+  return [{ serverId, serviceId, inboundIds }, ...additionalTargets];
+}
+export function bundleService(plan: ServicePlan, target: StoreTarget): ServicePlan {
+  if (!target.inboundIds) return plan;
+  const selected = new Set(target.inboundIds);
+  const inbounds = plan.inbounds.filter(i => selected.has(i.inboundId));
+  if (!inbounds.length || inbounds.length !== selected.size) throw new Error('Choose inbounds that belong to this service.');
+  return { ...plan, inbounds };
+}
+export function bundleDetails(services: ServicePlan[], language: 'en' | 'fa') {
+  const fa = language === 'fa';
+  return services.map((s, i) => {
+    const { quotaGB, expiryDays } = s.rules;
+    const quota = quotaGB ? `${quotaGB} ${fa ? 'گیگابایت' : 'GB'}` : fa ? 'حجم نامحدود' : 'Unlimited data';
+    const duration = expiryDays ? `${expiryDays} ${fa ? 'روز' : 'days'}` : fa ? 'بدون انقضا' : 'No expiry';
+    return `${services.length > 1 ? (i + 1) + '. ' : ''}${s.name} · ${quota} · ${duration} · ${s.inbounds.length} ${fa ? 'اینباند' : s.inbounds.length === 1 ? 'inbound' : 'inbounds'}`;
+  }).join('\n');
+}
 export interface TransferSettings { enabled: boolean; currency: 'IRT' | 'IRR'; cardNumber: string; cardHolder: string; bankName: string; instructions: string; adminIds: string[] }
 export interface StoreButton { label: string; url: string }
 export const defaultBotText = {
@@ -36,14 +60,14 @@ export const orderMessages = {
 export type OrderMessageKey = keyof typeof orderMessages;
 export type BotTextKey = keyof typeof defaultBotText.en | OrderMessageKey;
 export const botTextFields = { support: 'Support button', terms: 'Terms button', choose: 'Plan selection message', pay: 'Stars checkout button', page: 'Customer page link label' };
-const defaultTerms = { en: 'Each purchase creates one subscription with the data and duration shown for your plan. After payment, use My configs to retrieve it. For order or payment questions use /paysupport.', fa: 'با هر خرید یک اشتراک با حجم و مدت درج‌شده در سرویس ساخته می‌شود. پس از پرداخت از «کانفیگ‌های من» دوباره به آن دسترسی دارید. برای پیگیری سفارش یا پرداخت، /paysupport را بفرستید.' };
+const defaultTerms = { en: 'You receive a separate subscription for each server in your bundle. Each has the data and duration shown. Use My configs to retrieve your links and QR codes. For help use /paysupport.', fa: 'برای هر سرور بسته یک اشتراک جداگانه با حجم و مدت درج‌شده دریافت می‌کنید. برای دریافت دوبارهٔ لینک‌ها و کدهای QR، «کانفیگ‌های من» را بزنید. برای پیگیری سفارش یا پرداخت، /paysupport را بفرستید.' };
 export function botText(config: StoreConfig, key: BotTextKey) {
   const defaults = Object.hasOwn(orderMessages, key) ? orderMessages[key as OrderMessageKey][config.language] : defaultBotText[config.language][key as keyof typeof defaultBotText.en];
   return config.copy?.[key]?.trim() || defaults;
 }
 export interface StoreConfig { copy?: Partial<Record<BotTextKey, string>>; revision: number; name: string; welcome: string; language: 'en' | 'fa'; support: string; terms: string; thankYou: string; buyLabel: string; configsLabel: string; buttonColumns: number; buttons: StoreButton[]; products: StoreProduct[]; enabled: boolean; starsEnabled: boolean; transfer: TransferSettings }
 export interface StoreView { config: StoreConfig; hasToken: boolean; username: string; webhook: string; connected: boolean }
-export interface StoreOrder { id: string; user_id: number; product_name: string; amount: number; status: string; created_at: number; paid_at: number | null; email: string; error: string; currency: string; payment_method: string; has_receipt: boolean; receipt_version: number }
+export interface StoreOrder { id: string; user_id: number; product_name: string; amount: number; status: string; created_at: number; paid_at: number | null; email: string; error: string; currency: string; payment_method: string; has_receipt: boolean; receipt_version: number; server_count: number; reviewed_by: string }
 export function newStore(): StoreConfig { return { revision: 0, name: 'BenX Store', welcome: 'Welcome! Choose a plan and get your connection in seconds.', language: 'en', support: '', terms: defaultTerms.en, thankYou: 'Thank you for your purchase. Your connection is ready.', buyLabel: 'Browse plans', configsLabel: 'My configs', buttonColumns: 2, buttons: [], products: [], enabled: false, starsEnabled: true, transfer: { enabled: false, currency: 'IRT', cardNumber: '', cardHolder: '', bankName: '', instructions: '', adminIds: [] } }; }
 export function normalizeDigits(value: string) { return value.replace(/[۰-۹٠-٩]/g, c => String('۰۱۲۳۴۵۶۷۸۹'.includes(c) ? '۰۱۲۳۴۵۶۷۸۹'.indexOf(c) : '٠١٢٣٤٥٦٧٨٩'.indexOf(c))); }
 export function storeAmount(amount: number, currency: string, language: 'en' | 'fa' = 'en') { return `${amount.toLocaleString(language === 'fa' ? 'fa-IR' : 'en-US')} ${currency === 'XTR' ? '⭐' : currency === 'IRT' ? language === 'fa' ? 'تومان' : 'toman' : language === 'fa' ? 'ریال' : 'rial'}`; }
@@ -68,7 +92,19 @@ export function validateStore(value: unknown): StoreConfig {
   if (!Array.isArray(s.buttons) || s.buttons.length > 8 || !Array.isArray(s.products) || s.products.length > 50) throw new Error('Use up to 8 custom buttons and 50 products.');
   for (const b of s.buttons) { if (!b || typeof b.label !== 'string' || !b.label.trim() || b.label.length > 40 || typeof b.url !== 'string' || b.url.length > 1000) throw new Error('Check the custom button label and link.'); const u = new URL(b.url); if (u.protocol !== 'https:' || u.username || u.password) throw new Error('Custom buttons require an HTTPS link.'); }
   const ids = new Set<string>();
-  for (const p of s.products) { if (!p || !/^[a-zA-Z0-9_-]{1,40}$/.test(p.id) || ids.has(p.id) || typeof p.name !== 'string' || !p.name.trim() || p.name.length > 32 || typeof p.description !== 'string' || !p.description.trim() || p.description.length > 255 || typeof p.serverId !== 'string' || typeof p.serviceId !== 'string' || !p.serverId || !p.serviceId || !Number.isSafeInteger(p.price) || p.price < (s.starsEnabled ? 1 : 0) || p.price > 1000000 || typeof p.enabled !== 'boolean') throw new Error('Products need a unique ID, name, description, server, service and a valid whole-number price for each enabled payment method.'); ids.add(p.id); }
+  for (const p of s.products) {
+    if (!p || typeof p.id !== 'string' || !/^[a-zA-Z0-9_-]{1,40}$/.test(p.id) || ids.has(p.id) || typeof p.name !== 'string' || !p.name.trim() || p.name.length > 32 || typeof p.description !== 'string' || !p.description.trim() || p.description.length > 255 || !Number.isSafeInteger(p.price) || p.price < (s.starsEnabled && p.enabled ? 1 : 0) || p.price > 1000000 || typeof p.enabled !== 'boolean') throw new Error('Products need a unique ID, name, description, server, service and a valid whole-number price for each enabled payment method.');
+    ids.add(p.id);
+    if (p.additionalTargets !== undefined && (!Array.isArray(p.additionalTargets) || p.additionalTargets.length >= maxBundleServers)) throw new Error('A bundle supports up to 8 servers.');
+    const servers = new Set<string>();
+    for (const group of bundleTargets(p)) {
+      if (!group || typeof group.serverId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(group.serverId) || typeof group.serviceId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(group.serviceId)) throw new Error('Choose a server and service for each group.');
+      if (servers.has(group.serverId)) throw new Error('Choose each server only once per bundle.');
+      servers.add(group.serverId);
+      const selected = group.inboundIds;
+      if (selected !== undefined && (!Array.isArray(selected) || !selected.length || selected.length > 1000 || new Set(selected).size !== selected.length || selected.some(id => !Number.isSafeInteger(id) || id < 1))) throw new Error('Select one or more distinct inbounds.');
+    }
+  }
   const t = s.transfer;
   if (typeof t.enabled !== 'boolean' || !['IRT', 'IRR'].includes(t.currency) || !Array.isArray(t.adminIds) || t.adminIds.length > 10 || [t.cardNumber, t.cardHolder, t.bankName, t.instructions, ...t.adminIds].some(v => typeof v !== 'string')) throw new Error('Check card-transfer settings.');
   t.cardNumber = normalizeDigits(t.cardNumber).replace(/[\s-]/g, '');
@@ -77,6 +113,7 @@ export function validateStore(value: unknown): StoreConfig {
   if (t.enabled && (!t.cardNumber || !t.cardHolder.trim() || !t.adminIds.length)) throw new Error('Card transfers need the seller’s card number, cardholder name and Telegram admin ID.');
   if (s.products.some(p => p.transferPrice !== undefined && (!Number.isSafeInteger(p.transferPrice) || p.transferPrice < 0 || p.transferPrice > 1e12) || t.enabled && p.enabled && !p.transferPrice)) throw new Error('Set a whole-number transfer price for each active plan.');
   if (s.enabled && !s.starsEnabled && !t.enabled) throw new Error('Enable at least one payment method before opening sales.');
+  if (s.enabled && (!s.support.trim() || !s.terms.trim() || !s.products.some(p => p.enabled))) throw new Error('Add support details, purchase terms, and at least one active product.');
   return s;
 }
 export function matchesPayment(order: { id: string; user_id: number; amount: number; status: string; currency?: string; payment_method?: string }, payment: { invoice_payload?: unknown; currency?: unknown; total_amount?: unknown }, userId: number): boolean { return (!order.currency || order.currency === 'XTR') && (!order.payment_method || order.payment_method === 'stars') && order.id === payment.invoice_payload && order.user_id === userId && payment.currency === 'XTR' && payment.total_amount === order.amount && ['pending', 'paid', 'processing', 'delivery_failed', 'delivered'].includes(order.status); }

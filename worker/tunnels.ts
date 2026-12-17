@@ -1,6 +1,6 @@
 import { callRemoteJson, type StoredServer } from './remote';
 import { HttpError, readJson } from './security';
-import { tunnelCatalog, supportedTunnelMethods, privateLink, type TunnelMethod } from '../shared/tunnels';
+import { tunnelEndpoint, tunnelConflict, tunnelSockets, tunnelCatalog, supportedTunnelMethods, privateLink, type TunnelMethod } from '../shared/tunnels';
 export interface TunnelInput { name: string; sourceId: string; targetId: string; method: TunnelMethod; sourceHost: string; targetHost: string; port: number; listenPort: number; destinationHost: string; destinationPort: number; subnet: string; mtu?: number; mimic?: 'ssh' | 'tls'; domain?: string }
 export interface TunnelRow { id: string; source_id: string; target_id: string; state: string; data: string; updated_at: number; desired_state?: string; lease?: string | null; lease_until?: number; error?: string }
 interface DesiredTunnel extends TunnelInput { _benxEndpoints?: { source: string; target: string }; _benxRekey?: boolean }
@@ -18,17 +18,16 @@ export function validateTunnel(input: TunnelInput) {
   const parts = input.subnet.split('/')[0].split('.').map(Number); if (parts.some(p => p > 255) || parts[3] % 4) throw new HttpError(400, 'Use the network address of a private /30 subnet.');
   return input;
 }
-async function server(env: Env, id: string) { const s = await env.DB.prepare('SELECT * FROM servers WHERE id=?').bind(id).first<StoredServer>(); if (!s || s.kind !== 'server' || !s.enabled) throw new HttpError(400, 'Both connections must be enabled full-access servers.'); return s; }
-function sshHost(s: StoredServer) { try { const url = new URL(s.url); return url.protocol === 'ssh:' ? url.hostname.replace(/^\[|\]$/g, '') : ''; } catch { return ''; } }
+async function server(env: Env, id: string) { const s = await env.DB.prepare('SELECT * FROM servers WHERE id=?').bind(id).first<StoredServer>(); if (!s || s.kind !== 'server' || !s.enabled || s.is_candidate) throw new HttpError(400, 'Both connections must be enabled full-access servers.'); return s; }
 function literalHost(host: string) { return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':') && /^[a-f0-9:]+$/i.test(host); }
 function endpointHosts(input: DesiredTunnel, peers: StoredServer[], replacementPending: boolean) {
-  const previous = input._benxEndpoints, next = { source: sshHost(peers[0]), target: sshHost(peers[1]) };
+  const previous = input._benxEndpoints, next = { source: tunnelEndpoint(peers[0]), target: tunnelEndpoint(peers[1]) };
   let changed = false;
   for (const role of ['source', 'target'] as const) {
     const key = `${role}Host` as const, was = previous?.[role];
     if (next[role] && was && next[role] !== was) changed = true;
     // Keep intentional VPN interface/DNS overrides; replace an IP tied to the old SSH destination.
-    if (next[role] && literalHost(input[key]) && input[key] !== '127.0.0.1' && input[key] !== '::1' && (was ? input[key] === was : replacementPending) && input[key] !== next[role]) { input[key] = next[role]; changed = true; }
+    if (next[role] && (literalHost(input[key]) || was === input[key] && replacementPending) && input[key] !== '127.0.0.1' && input[key] !== '::1' && (was ? input[key] === was : replacementPending) && input[key] !== next[role]) { input[key] = next[role]; changed = true; }
   }
   input._benxEndpoints = next;
   return changed;
@@ -120,7 +119,7 @@ export async function tunnelsRoute(request: Request, env: Env, allowed: (id: str
   const match = new URL(request.url).pathname.match(/^\/api\/tunnels(?:\/([a-f0-9-]{36}))?$/), id = match?.[1];
   if (!id && request.method === 'GET') return Response.json((await env.DB.prepare('SELECT * FROM tunnels ORDER BY updated_at DESC LIMIT 100').all<TunnelRow>()).results.filter(r => allowed(r.source_id) && allowed(r.target_id)));
   if (id) {
-    const row = await env.DB.prepare('SELECT * FROM tunnels WHERE id=?').bind(id).first<TunnelRow>(); if (!row) throw new HttpError(404, 'Tunnel not found.');
+    const row = await env.DB.prepare('SELECT * FROM tunnels WHERE id=?').bind(id).first<TunnelRow>(); if (!row || !allowed(row.source_id) || !allowed(row.target_id)) throw new HttpError(404, 'Tunnel not found.');
     if (request.method === 'POST') { const peers = await Promise.all([server(env, row.source_id), server(env, row.target_id)]); return Response.json(await Promise.all(peers.map(s => callRemoteJson(s, env, { path: `/benx/v1/tunnels/${id}/status`, method: 'GET' })))); }
     if (request.method !== 'DELETE') throw new HttpError(405, 'Method not allowed.');
     await env.DB.prepare("UPDATE tunnels SET desired_state='removed',state='removing',error='',updated_at=? WHERE id=?").bind(Date.now(), id).run();
@@ -131,15 +130,24 @@ export async function tunnelsRoute(request: Request, env: Env, allowed: (id: str
   if (request.method !== 'POST') throw new HttpError(405, 'Method not allowed.');
   const input = validateTunnel(await readJson<TunnelInput>(request));
   if (!supportedTunnelMethods.includes(input.method)) throw new HttpError(400, 'This tunnel method is retired from new setup. Choose WireGuard, SSH or FRP with TLS. Existing tunnels can still be checked and removed.');
-  if (privateLink(input.method)) {
-    const existing = await env.DB.prepare("SELECT data FROM tunnels WHERE state!='removed' AND (source_id IN (?,?) OR target_id IN (?,?))").bind(input.sourceId, input.targetId, input.sourceId, input.targetId).all<{ data: string }>();
-    if (existing.results.some(row => { const other = JSON.parse(row.data) as TunnelInput; return privateLink(other.method) && other.subnet === input.subnet; })) throw new HttpError(409, 'This private subnet is already reserved on an endpoint. Choose another /30 subnet or remove the old tunnel first.');
-  }
+  if (!allowed(input.sourceId) || !allowed(input.targetId)) throw new HttpError(403, 'Both endpoints must be in your workspace.');
+  const existing = await env.DB.prepare("SELECT data FROM tunnels WHERE state!='removed' AND (source_id IN (?,?) OR target_id IN (?,?))").bind(input.sourceId, input.targetId, input.sourceId, input.targetId).all<{ data: string }>();
+  const conflict = tunnelConflict(input, existing.results.map(row => JSON.parse(row.data) as TunnelInput));
+  if (conflict === 'subnet') throw new HttpError(409, 'This private subnet is already reserved on an endpoint. Choose another /30 subnet or remove the old tunnel first.');
+  if (conflict) throw new HttpError(409, 'This tunnel port is already in use on an endpoint. Choose a different port.');
   const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM tunnels WHERE state!='removed'").first<{ n: number }>(); if ((count?.n || 0) >= 100) throw new HttpError(400, 'Remove unused tunnels before adding more.');
   const peers = await Promise.all([server(env, input.sourceId), server(env, input.targetId)]);
-  const saved: DesiredTunnel = { ...input, _benxEndpoints: { source: sshHost(peers[0]), target: sshHost(peers[1]) } };
+  for (const peer of peers) {
+    if (peer.url?.startsWith('ssh://') && tunnelSockets(input).some(s => s.id === peer.id && s.protocol === 'TCP' && s.port === Number(new URL(peer.url).port || 22))) throw new HttpError(409, 'Keep the SSH management port free.');
+  }
+  const saved: DesiredTunnel = { ...input, _benxEndpoints: { source: tunnelEndpoint(peers[0]), target: tunnelEndpoint(peers[1]) } };
   const tunnelId = crypto.randomUUID(), row: TunnelRow = { id: tunnelId, source_id: input.sourceId, target_id: input.targetId, state: 'preparing', data: JSON.stringify(saved), updated_at: Date.now(), desired_state: 'configured' };
-  await env.DB.prepare('INSERT INTO tunnels(id,source_id,target_id,state,data,updated_at,desired_state) VALUES(?,?,?,?,?,?,?)').bind(tunnelId, row.source_id, row.target_id, row.state, row.data, row.updated_at, 'configured').run();
+  // Fence concurrent submissions, including a double click before the first job finishes.
+  const inserted = await env.DB.prepare(`INSERT INTO tunnels(id,source_id,target_id,state,data,updated_at,desired_state)
+    SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM tunnels WHERE state!='removed' AND (source_id IN (?,?) OR target_id IN (?,?)))=?
+    AND NOT EXISTS(SELECT 1 FROM replacements WHERE server_id IN (?,?) AND state NOT IN ('completed','cancelled'))`)
+    .bind(tunnelId, row.source_id, row.target_id, row.state, row.data, row.updated_at, 'configured', input.sourceId, input.targetId, input.sourceId, input.targetId, existing.results.length, input.sourceId, input.targetId).run();
+  if (inserted.meta?.changes === 0) throw new HttpError(409, 'The endpoint configuration changed. Refresh and retry after replacement finishes.');
   const result = await reconcileTunnel(env, row, true);
   if (result.error) throw new HttpError(502, result.error);
   return Response.json({ id: tunnelId, configured: result.state === 'configured', pending: result.pending || false }, { status: result.pending ? 202 : 201 });

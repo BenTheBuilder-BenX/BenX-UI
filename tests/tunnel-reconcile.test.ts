@@ -44,6 +44,21 @@ describe('Durable paired tunnel reconciliation', () => {
     await expect(tunnelsRoute(new Request('https://benx.example/api/tunnels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }), env)).rejects.toMatchObject({ status: 409 });
     expect(remote).not.toHaveBeenCalled();
   });
+  it('guards UDP listener collisions, reverse TCP listener conflicts and the management port', async () => {
+    saved();
+    const attempt = (changes: Partial<TunnelInput>) => tunnelsRoute(new Request('https://benx.example/api/tunnels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...input, subnet: '10.82.1.0/30', ...changes }) }), env);
+    await expect(attempt({})).rejects.toThrow('already in use');
+    await expect(attempt({ method: 'ssh-reverse', listenPort: 2223, port: 2223 })).rejects.toThrow('already in use');
+    await expect(attempt({ method: 'frp-tls', port: 22 })).rejects.toThrow('management');
+    expect(remote).not.toHaveBeenCalled();
+  });
+  it('uses the public address of a replacement paired by installer', async () => {
+    saved('pending');
+    db.prepare("UPDATE servers SET url='agent://11111111-1111-4111-8111-111111111111/',public_host='9.9.9.9' WHERE id='source'").run();
+    await reconcileTunnels(env);
+    expect(JSON.parse(row().data)).toMatchObject({ sourceHost: '9.9.9.9', _benxRekey: false });
+    expect(remote.mock.calls.filter(c => c[2].path.endsWith('/prepare'))[1][2].body?.peerHost).toBe('9.9.9.9');
+  });
   it('checks healthy endpoints without removing services or rotating their existing keys', async () => {
     saved(); await reconcileTunnels(env); await reconcileTunnels(env);
     expect(remote.mock.calls.map(c => c[2].path.split('/').at(-1))).toEqual(['status', 'status', 'status', 'status']);

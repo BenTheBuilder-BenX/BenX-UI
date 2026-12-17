@@ -16,3 +16,28 @@ export const privateLink = (method: string) => ['wireguard', 'gre', 'ipip'].incl
 export const supportedTunnelMethods: TunnelMethod[] = ['wireguard', 'ssh-direct', 'ssh-reverse', 'frp-tls', 'frp-wss'];
 export const supportedTunnels = tunnelCatalog.filter(m => supportedTunnelMethods.includes(m.id));
 export interface TunnelTestResult { method: TunnelMethod; state: 'passed' | 'failed' | 'unsupported'; message: string; latencyMs?: number; jitterMs?: number; lossPercent?: number; uploadMbps?: number; downloadMbps?: number; bytes?: number; durationMs?: number; testedAt: number; scope: string; cleanup?: string }
+
+type Pair = { sourceId: string; targetId: string; method: TunnelMethod; port: number; listenPort: number; subnet: string };
+export function tunnelPort(method: TunnelMethod) { return method === 'wireguard' ? 51830 : method.startsWith('ssh-') ? 2223 : 8443; }
+export function tunnelSockets(tunnel: Pair) {
+  const { sourceId, targetId, method, port, listenPort } = tunnel;
+  if (method === 'wireguard') return [sourceId, targetId].map(id => ({ id, port, protocol: 'UDP' }));
+  if (privateLink(method)) return [];
+  return [{ id: targetId, port, protocol: method === 'phormal-relay' ? 'UDP' : 'TCP' },
+    { id: method === 'ssh-direct' ? sourceId : targetId, port: listenPort, protocol: 'TCP' }];
+}
+export function tunnelConflict(tunnel: Pair, others: Pair[]) {
+  const sockets = tunnelSockets(tunnel), used = others.flatMap(tunnelSockets);
+  if (privateLink(tunnel.method) && others.some(p => privateLink(p.method) && p.subnet === tunnel.subnet && [p.sourceId, p.targetId].some(id => id === tunnel.sourceId || id === tunnel.targetId))) return 'subnet';
+  for (const socket of sockets) {
+    if (used.some(s => s.id === socket.id && s.port === socket.port && s.protocol === socket.protocol)) return 'port';
+    used.push(socket);
+  }
+  return '';
+}
+
+export function tunnelEndpoint(server?: { url: string; public_host?: string }) {
+  if (server?.public_host) return server.public_host;
+  if (!server?.url?.startsWith('ssh://')) return '';
+  try { return new URL(server.url).hostname.replace(/^\[|\]$/g, ''); } catch { return ''; }
+}

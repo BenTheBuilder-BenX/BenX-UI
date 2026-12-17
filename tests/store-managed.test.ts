@@ -37,7 +37,7 @@ beforeEach(async () => {
   const product = { id: 'pro', name: 'Pro', description: '100 GB', price: 100, enabled: true, serverId: 's', serviceId: 'pro' }; config.products = [product];
   db.prepare("INSERT INTO telegram_store(id,revision,config,secrets,username,webhook,connected) VALUES(1,0,?,?,'test_bot','https://benx.example.com/telegram/webhook',1)").run(JSON.stringify(config), await encrypt({ token: '123456789:' + 'a'.repeat(32), hook: 'h'.repeat(32) }, key));
   db.prepare("INSERT INTO telegram_orders(id,update_key,user_id,product_name,amount,status,created_at,paid_at,email,snapshot,charge_id) VALUES(?,1,123,'Pro',100,'paid',?,?,?,?,'confirmed-charge')").run(orderId, Date.now(), Date.now(), email, JSON.stringify({ product, service: d.policy.services[0], serverId: 's' }));
-  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => { const method = url.split('/').at(-1)!; telegram.push({ method, body: JSON.parse(String(init.body)) }); return Response.json({ ok: !(blockDelivery && method === 'sendMessage'), result: true }); }));
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => { const method = url.split('/').at(-1)!; telegram.push({ method, body: init.body instanceof FormData ? Object.fromEntries(init.body.entries()) : JSON.parse(String(init.body)) }); return Response.json({ ok: !(blockDelivery && method === 'sendMessage'), result: true }); }));
   remote.mockReset(); remote.mockImplementation(async (_server, _env, request) => {
     if (request.path === '/benx/v1/capabilities') return { features: ['weighted-accounting', 'desired-state'] };
     if (request.path === '/benx/v1/control/status') { if (unavailable) throw new Error('VPS offline'); return { serverId: 's', revision: liveRevision, drift: false, job: { state: 'succeeded' } }; }
@@ -75,7 +75,7 @@ describe('Managed Telegram provisioning and recovery', () => {
     await dnsOffer(true); await settleOrder();
     expect(order()).toMatchObject({ status: 'delivered', error: '' });
     expect(live.state.clients[email].inboundIds).toEqual([1, 2]);
-    const text = String(telegram.at(-1)?.body.text), pageUrl = text.match(/https:\/\/subs\.example\.com\/sub\/[a-f0-9]{64}\/page/)?.[0];
+    const text = String(telegram.at(-2)?.body.text), pageUrl = text.match(/https:\/\/subs\.example\.com\/sub\/[a-f0-9]{64}\/page/)?.[0];
     expect(pageUrl).toBeTruthy();
     const url = pageUrl!.slice(0, -5);
     expect(atob(await (await publicSubscription(new Request(url), env)).text())).toContain('127.0.0.1:18000');
@@ -98,7 +98,7 @@ describe('Managed Telegram provisioning and recovery', () => {
     const snapshot = JSON.parse((db.prepare('SELECT snapshot FROM telegram_orders WHERE id=?').get(orderId) as {snapshot: string}).snapshot);
     db.prepare('UPDATE telegram_orders SET snapshot=? WHERE id=?').run(JSON.stringify({...snapshot, service: plan}), orderId);
     await settleOrder(); expect(order().status).toBe('delivered');
-    const delivery = String(telegram.at(-1)?.body.text), url = delivery.match(/https:\/\/subs\.example\.com\/sub\/[a-f0-9]{64}/)![0];
+    const delivery = String(telegram.at(-2)?.body.text), url = delivery.match(/https:\/\/subs\.example\.com\/sub\/[a-f0-9]{64}/)![0];
     expect(delivery).toContain('/v2box'); expect(delivery).not.toContain('/v2ray');
     expect(atob(await (await publicSubscription(new Request(url), env)).text())).toContain('masterdns://');
     expect(await (await publicSubscription(new Request(url + '/page?lang=en'), env)).text()).toContain('unmetered and can be unlimited');
@@ -122,7 +122,8 @@ describe('Managed Telegram provisioning and recovery', () => {
     expect(applications[0].document.policy.clients[email].serviceId).toBe('pro');
     expect(applications.at(-1)?.document.state.clients[email].enable).toBe(true);
     expect(remote.mock.calls.some(c => /\/clients\/(add|update\/)/.test(c[2].path))).toBe(false);
-    expect(telegram.at(-1)?.body.text).toContain('/v2ray'); expect(telegram.at(-1)?.body.protect_content).toBe(true);
+    expect(telegram.at(-2)?.body.text).toContain('/v2ray'); expect(telegram.at(-2)?.body.protect_content).toBe(true);
+    expect(telegram.at(-1)).toMatchObject({ method: 'sendPhoto', body: { chat_id: '123', protect_content: 'true', photo: expect.any(Blob) } });
   });
   it('recovers an ambiguous accepted agent apply without generating another client or subscription identity', async () => {
     loseApplyResponse = true; await fulfillOrder(env, orderId);

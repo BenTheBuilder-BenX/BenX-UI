@@ -3,7 +3,7 @@ import { customerPageDesign } from './subscription-settings';
 import { originalSubscriptionPage, originalThemeNames } from '../shared/original-subscription-page';
 import { subscriptionQR } from './subscription-qr';
 import { isDarkSubscriptionTheme } from '../shared/supplied-subscription-layouts';
-import { nativeSubscriptionLinks } from './subscriptions';
+import { nativeSubscriptionLinks, pairedLinks, type PairedAccess } from './subscriptions';
 import { subscriptionUsage } from './subscription-metadata';
 import { parseProxy } from '../shared/subscriptions';
 import { subscriptionDashboard, subscriptionLayout } from '../shared/subscription-layouts';
@@ -24,8 +24,8 @@ export async function pageDesignRoute(request: Request, env: Env, serverId: stri
   if (!updated) throw new HttpError(409, 'Template changed. Refresh before saving.');
   return Response.json({ design, version: updated.version });
 }
-export async function subscriptionLanding(request: Request, env: Env, server: StoredServer, email: string, token: string, identity: string, rating: number | null = null) {
-  const detail = parseObject(await callRemoteJson(server, env, { path: '/panel/api/clients/get/' + encodeURIComponent(email), method: 'GET' }));
+export async function subscriptionLanding(request: Request, env: Env, server: StoredServer, email: string, token: string, identity: string, rating: number | null = null, access?: PairedAccess) {
+  const detail = access?.active.detail ?? parseObject(await callRemoteJson(server, env, { path: '/panel/api/clients/get/' + encodeURIComponent(email), method: 'GET' }));
   const { client: c, traffic: t, up, down, used, quota, expiry, active } = subscriptionUsage(detail);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(c.subId || '')));
   const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
@@ -70,9 +70,9 @@ export async function subscriptionLanding(request: Request, env: Env, server: St
     return `<article class="connection-card"><strong dir="auto">${h(name)}</strong><input readonly aria-label="${h(name)}" value="${h(link)}"><button data-copy="${h(link)}">${h(l[17])}</button></article>`;
   }).join('');
   if (active && server.kind === 'server') {
-    const inbounds = await callRemoteJson(server, env, { path: '/panel/api/inbounds/list', method: 'GET' }) as import('../shared/types').Inbound[];
+    const inbounds = access?.active.inbounds ?? await callRemoteJson(server, env, { path: '/panel/api/inbounds/list', method: 'GET' }) as import('../shared/types').Inbound[];
     const own = inbounds.filter(i => i.enable && !i.excludeFromSub && !(i.expiryTime > 0 && i.expiryTime < Date.now()) && (!plan || plan.inbounds.some(p => p.inboundId === i.id)) && importClients(i).some(client => client.email === email));
-    connectionCards = connectionCardsFor(await nativeSubscriptionLinks(server, env, email, own));
+    connectionCards = connectionCardsFor(access ? await pairedLinks(env, access, email, plan) : await nativeSubscriptionLinks(server, env, email, own));
     if (own.length && own.every(i => i.protocol === 'masterdnsvpn' && !parseObject(i.settings).meteredInboundId)) available = available.filter(f => f === 'v2box');
     files = own.filter(i => ['openvpn', 'wireguard-native', 'wireguard', 'ssh', 'openconnect', 'masterdnsvpn'].includes(i.protocol)).map(i => { const settings = parseObject(i.settings), type = i.protocol === 'openvpn' ? `OpenVPN · ${String(settings.transport === 'both' ? 'udp' : settings.transport || 'udp').toUpperCase()} · ${settings.authentication === 'password' ? 'Username / password' : 'Certificate'}` : ['wireguard-native', 'wireguard'].includes(i.protocol) ? 'WireGuard' : i.protocol === 'masterdnsvpn' ? 'MasterDNSVPN' : i.protocol === 'ssh' ? 'SSH' : 'OpenConnect'; return `<article><strong>${h(i.remark)}</strong><p>${h(type)}</p><a href="${origin}/sub/${token}/download?inbound=${i.id}">${h(l[18])}</a>${i.protocol === 'masterdnsvpn' ? `<p><a href="${origin}/sub/${token}/download?inbound=${i.id}&amp;file=resolvers">client_resolvers.txt</a></p><p>${h(dnsInstructions[settings.meteredInboundId ? 0 : 1])}</p>` : ''}</article>`; }).join('');
     if (own.some(i => i.protocol === 'openvpn' && parseObject(i.settings).authentication === 'password')) {

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { generatedSecrets } from './deploy.mjs';
+import { testStoreRuntime } from './test-store-runtime.mjs';
 
 const out = resolve('test-results/install-runtime');
 mkdirSync(out, { recursive: true });
@@ -62,5 +64,119 @@ try {
   assert.equal(listed[0].online, undefined, 'A new server has no health check yet');
   assert.ok(!JSON.stringify(listed).includes(pairingToken));
   assert.equal((await call('/sub/invalid')).status, 404);
+  await verifyRecovery(enrollment.id, nodeToken, cookie, owner.entryPath);
   console.log(JSON.stringify({ runtime: 'Cloudflare local workerd + D1', automaticSchema: 'passed', firstInstallClaim: 'passed', activationAndGeneratedLogin: 'passed', seedRejected: 'passed', credentialChangeAndSessionRevocation: 'passed', originalRecoveryKeys: 'passed', authenticatedReadRoutes: reads.length, anonymousIsolation: 'passed', originRejection: 'passed', outboundEnrollmentPairingPolling: 'passed', credentialRedaction: 'passed', liveAccountWrites: false }));
 } finally { await mf.dispose(); }
+
+await testStoreRuntime();
+await verifyUpgrade();
+
+// Exercise the real Worker, command queue, D1 leases and logical cutover. Both agents are local emulators.
+async function verifyRecovery(id, key, cookie, entry) {
+  const panel = async (path, body) => {
+    const response = await call('/api/servers/' + id + path, body ? 'POST' : 'GET', body, cookie, entry);
+    assert.ok(response.ok, path + ' failed ' + response.status + (response.ok ? '' : ' ' + await response.text()));
+    return response.json();
+  };
+  const channel = async (node, token, action, body) => {
+    const result = await call('/api/agent/' + action + '/' + node, 'POST', body, '', '', { Authorization: 'Bearer ' + token });
+    if (result.status === 401 && action === 'poll') return null;
+    assert.equal(result.status, 200);
+    return result.json();
+  };
+  let running = true, retired = false;
+  const agent = async (node, token) => {
+    let saved;
+    while (running) {
+      const job = await channel(node, token, 'poll', {});
+      if (!job) break;
+      if (!job.command) { await wait(140); continue; }
+      const { id: commandId, input } = job.command;
+      let obj;
+      if (input.path.endsWith('/control/status')) obj = { serverId: saved?.serverId, revision: saved?.revision || 0, job: { state: 'succeeded' } };
+      else if (input.path.endsWith('/control/apply')) {
+        saved = input.body;
+        assert.equal(saved.serverId, id);
+        assert.equal(Boolean(saved.replacement), node !== id);
+        obj = { state: 'queued' };
+      } else if (input.path.endsWith('/control/export')) obj = saved.document;
+      else if (input.path.endsWith('/clients/get/alice')) obj = saved.document.state.clients.alice;
+      else if (input.path.endsWith('/inbounds/list')) obj = saved.document.state.inbounds.map(i => ({ ...i, settings: { ...i.settings, clients: [saved.document.state.clients.alice] } }));
+      else if (input.path.endsWith('/server/status')) obj = { xray: { state: 'running' } };
+      else if (input.path.endsWith('/control/retire')) { assert.equal(node, id); retired = true; obj = { retired: true }; }
+      else throw Error('Unexpected simulated command ' + input.path);
+      await channel(node, token, 'result', { id: commandId, status: 200, result: { success: true, obj } });
+    }
+  };
+  const until = async check => {
+    for (let n = 0; n < 100; n++) { if (await check()) return; await wait(120); }
+    throw Error('Recovery did not reach expected state.');
+  };
+  const agents = [agent(id, key)];
+  try {
+    const document = await panel('/control', { action: 'export' });
+    document.state.nextId = 2;
+    document.state.clients.alice = { id: randomUUID(), email: 'alice', subId: randomUUID(), enable: true, inboundIds: [1] };
+    document.state.inbounds = [{ id: 1, protocol: 'vless', port: 443, remark: 'Local test', enable: true, settings: { publicHost: '1.1.1.1', decryption: 'none' }, streamSettings: { network: 'tcp' }, sniffing: {} }];
+    await panel('/control', { action: 'save', revision: 1, document });
+    await until(async () => (await panel('/control')).phase === 'applying');
+    await panel('/control', { action: 'sync', revision: 2 });
+    await until(async () => (await panel('/control')).phase === 'synced');
+    const { token } = await panel('/subscriptions', { email: 'alice' });
+    const feed = async () => {
+      const response = await call('/sub/' + token + '/v2box');
+      assert.equal(response.status, 200);
+      return Buffer.from(await response.text(), 'base64').toString();
+    };
+    assert.ok((await feed()).includes('@1.1.1.1:443'));
+    const next = await panel('/replacement', { action: 'outbound', publicHost: '9.9.9.9', previousHost: '1.1.1.1', revision: 2 });
+    const pair = next.script.match(/Bearer ([a-f0-9]{64})/)[1], fresh = 'c'.repeat(64);
+    await channel(next.id, pair, 'pair', { token: fresh });
+    agents.push(agent(next.id, fresh));
+    await panel('/replacement', { action: 'retry' });
+    await until(async () => {
+      const state = (await panel('/control')).replacement;
+      assert.notEqual(state.state, 'failed', state.error);
+      if (state.state === 'ready') return true;
+      if (state.state === 'restoring') await panel('/replacement', { action: 'retry' });
+    });
+    assert.equal((await panel('/control')).inventory.hosts[0], '1.1.1.1');
+    assert.equal((await panel('/replacement', { action: 'cutover' })).id, id);
+    assert.ok((await feed()).includes('@9.9.9.9:443'));
+    await until(async () => retired && !(await panel('/control')).retirement);
+    console.log('Local D1 recovery passed. The same customer token served the new VPS and the old agent confirmed retirement.');
+  } finally { running = false; await Promise.all(agents); }
+}
+
+// Exercise the upgrade path independently from a fresh install. A populated
+// database must retain its subscriptions and review queue across cold starts.
+async function verifyUpgrade() {
+  const versions = JSON.parse(readFileSync('worker/migration-bundle.json', 'utf8'));
+  const opts = { ...options, d1Databases: { DB: randomUUID() } };
+  const runtime = new Miniflare(convertV4MiniflareOptions(opts));
+  try {
+    const db = await runtime.getD1Database('DB');
+    await db.prepare('CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
+    for (const migration of versions.slice(0, 26)) {
+      await db.batch([...migration.statements.map(sql => db.prepare(sql)), db.prepare('INSERT INTO d1_migrations(name) VALUES (?)').bind(migration.name)]);
+    }
+    await db.batch([
+      db.prepare("INSERT INTO servers(id,name,url,auth,credentials,created_at) VALUES('original','Test','https://server.example.com','token','saved',1)"),
+      db.prepare("INSERT INTO subscriptions(server_id,email,token_hash,secret,created_at,identity) VALUES('original','example','token-hash','saved',1,'user-id')"),
+      db.prepare("INSERT INTO telegram_orders(id,update_key,user_id,product_name,amount,status,created_at,email,snapshot,receipt_version) VALUES('order',1,1,'Bundle',100,'awaiting_approval',1,'example','saved',2)"),
+    ]);
+    for (let coldStart = 0; coldStart < 2; coldStart++) {
+      if (coldStart) await runtime.setOptions(convertV4MiniflareOptions(opts));
+      const response = await runtime.dispatchFetch(origin + '/api/session');
+      assert.equal(response.status, 200);
+      const updated = await runtime.getD1Database('DB');
+      assert.equal(await updated.prepare('SELECT count(*) AS total FROM d1_migrations').first('total'), versions.length);
+      assert.deepEqual(await updated.prepare('SELECT server_id, identity, token_hash, public_host FROM subscriptions JOIN servers ON server_id=servers.id').first(),
+        { server_id: 'original', identity: 'user-id', token_hash: 'token-hash', public_host: '' });
+      assert.deepEqual(await updated.prepare('SELECT status, receipt_version, sent_parts, notified_admins FROM telegram_orders').first(),
+        { status: 'awaiting_approval', receipt_version: 2, sent_parts: 0, notified_admins: '[]' });
+      assert.deepEqual((await updated.prepare('PRAGMA foreign_key_check').all()).results, []);
+    }
+    console.log('Local D1 upgrade passed. Existing profile, customer identity, subscription and pending receipt survived two cold starts.');
+  } finally { await runtime.dispose(); }
+}

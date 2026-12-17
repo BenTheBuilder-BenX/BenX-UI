@@ -1,71 +1,30 @@
-import { masterDNSBackend } from '../shared/masterdns';
-import { botText, productPrices, hydrateStore, matchesPayment, newStore, storeAmount, validateStore, type StoreConfig, type StoreProduct } from '../shared/store';
-import { formatNames, newPolicy, serviceClientFields, type ServerPolicy, type ServicePlan } from '../shared/policy';
-import { parseObject, type Client, type Inbound, type JsonObject, type ServerCapabilities } from '../shared/types';
-import type { StoredServer } from './remote';
-import { provisioningRequest as callRemoteJson, managedRow, reconcileServer } from './control';
+import { botText, bundleDetails, productPrices, hydrateStore, matchesPayment, newStore, storeAmount, validateStore, type StoreConfig } from '../shared/store';
+import { parseObject, type JsonObject } from '../shared/types';
 import { decrypt, encrypt, equalSecret, HttpError, readJson, readLimited, validateUrl } from './security';
-import { issueStoreSubscription, publicSubscription } from './subscriptions';
-import { policyRoute } from './policy';
+import { checkCatalog, invoiceCurrent, offerServices, type Snapshot } from './store-offers';
+import { prepareDelivery, revokeDelivery, sendDelivery, type Order } from './store-delivery';
+import { telegramCall } from './telegram-api';
+export { telegramCall } from './telegram-api';
 
 interface Secrets { token: string; hook: string; botId?: number }
 interface Saved { config: string; secrets: string; username: string; webhook: string; connected: number; revision: number }
-interface Order { id: string; update_key: number; user_id: number; product_name: string; amount: number; status: string; created_at: number; paid_at: number; email: string; snapshot: string; provision: string; delivery: string; charge_id: string; lease_until: number; currency: string; payment_method: string; receipt: string; receipt_notified: number; receipt_version: number; reviewed_at: number | null }
-interface Snapshot { terms?: string; product: StoreProduct; service: ServicePlan; serverId: string }
 interface Update { update_id: number; message?: { chat: { id: number; type: string }; from?: { id: number }; text?: string; photo?: { file_id: string; file_size?: number }[]; document?: { file_id: string; mime_type?: string; file_size?: number }; successful_payment?: { invoice_payload: string; currency: string; total_amount: number; telegram_payment_charge_id: string } }; callback_query?: { id: string; from: { id: number }; message?: { chat: { id: number; type: string } }; data?: string }; pre_checkout_query?: { id: string; from: { id: number }; currency: string; total_amount: number; invoice_payload: string } }
-const output = (value: unknown) => Response.json(value);
+const output = (value: unknown) => Response.json(value, { headers: { 'Cache-Control': 'no-store' } });
 async function saved(env: Env) { return env.DB.prepare('SELECT * FROM telegram_store WHERE id=1').first<Saved>(); }
 async function load(env: Env) { const row = await saved(env); if (!row) throw new HttpError(409, 'Save your Telegram store first.'); return { row, config: hydrateStore(JSON.parse(row.config) as StoreConfig), secrets: await decrypt<Secrets>(row.secrets, env.ENCRYPTION_KEY) }; }
-export async function telegramCall(token: string, method: string, body: JsonObject = {}) {
-  let response: Response;
-  try { response = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(8000) }); } catch { throw new HttpError(502, 'Telegram could not be reached. Try again.'); }
-  let value: { ok?: boolean; result?: unknown }; try { value = JSON.parse(new TextDecoder().decode(await readLimited(response, 128 * 1024))); } catch { throw new HttpError(502, 'Telegram returned an invalid response.'); }
-  if (!response.ok || !value.ok) throw new HttpError(502, 'Telegram rejected this action. Check the bot token and bot permissions.');
-  return value.result;
-}
-async function policyFor(env: Env, serverId: string): Promise<ServerPolicy> { const row = await env.DB.prepare('SELECT data,revision FROM server_policy WHERE server_id=?').bind(serverId).first<{ data: string; revision: number }>(); return row ? { ...JSON.parse(row.data), revision: row.revision } : newPolicy(); }
-async function target(env: Env, product: StoreProduct, checkRemote = true) {
-  const server = await env.DB.prepare('SELECT * FROM servers WHERE id=?').bind(product.serverId).first<StoredServer>();
-  if (!server?.enabled || server.version !== 'v3') throw new HttpError(409, 'This product needs an enabled 3X-UI 3.x or full-access server.');
-  const policy = await policyFor(env, server.id), service = policy.services.find(s => s.id === product.serviceId && s.enabled);
-  if (Object.keys(policy.clients).length >= 10000) throw new HttpError(409, 'This server has reached its client policy limit. Choose another server.');
-  if (!service || !service.inbounds.length || !service.formats.some(f => policy.subscriptions[f]?.enabled !== false)) throw new HttpError(409, 'Choose an enabled service with inbounds and subscription formats.');
-  if (server.kind !== 'server' && service.inbounds.some(i => i.multiplier !== 1)) throw new HttpError(409, 'Weighted store plans require a full-access server; a panel connection counts actual traffic.');
-  let passwordLength = 32;
-  if (checkRemote) {
-    const inbounds = await callRemoteJson(server, env, { path: '/panel/api/inbounds/list', method: 'GET' }) as Inbound[];
-    const included = service.inbounds.map(i => inbounds.find(n => n.id === i.inboundId));
-    for (const inbound of included) {
-      if (!inbound?.enable || inbound.excludeFromSub || inbound.expiryTime > 0 && inbound.expiryTime <= Date.now()) throw new HttpError(409, 'Choose active service inbounds visible in subscriptions.');
-      if (inbound.protocol === 'masterdnsvpn' && server.kind === 'server') {
-        let backend;
-        try { backend = masterDNSBackend(inbound, inbounds); } catch (error) { throw new HttpError(409, (error as Error).message); }
-        if (!backend && (service.rules.quotaGB || service.rules.expiryDays)) throw new HttpError(409, 'Standalone MasterDNS is unmetered and uses a shared key. Pair a private VLESS backend to sell a capped or expiring plan.');
-        if (!backend && included.length === 1 && (!service.formats.includes('v2box') || policy.subscriptions.v2box?.enabled === false)) throw new HttpError(409, 'Enable V2Box for a standalone MasterDNS product.');
-      } else if (!['vless', 'vmess', 'trojan', 'shadowsocks'].includes(inbound.protocol)) throw new HttpError(409, 'This inbound does not support automatic store delivery.');
-    }
-    const ssLengths = new Set(included.filter(i => i?.protocol === 'shadowsocks').map(i => String(parseObject(i!.settings).method || '')).filter(m => m.startsWith('2022-')).map(m => m === '2022-blake3-aes-128-gcm' ? 16 : 32));
-    if (ssLengths.size > 1) throw new HttpError(409, 'This service mixes incompatible Shadowsocks 2022 client key sizes. Use separate services.');
-    if (ssLengths.size) passwordLength = [...ssLengths][0];
-    if (server.kind === 'server') {
-      if (included.some(i => i!.protocol !== 'masterdnsvpn' && !parseObject(i!.settings).publicHost)) throw new HttpError(409, 'Set a public proxy host on every service inbound.');
-      const capabilities = await callRemoteJson(server, env, { path: '/benx/v1/capabilities', method: 'GET' }) as ServerCapabilities;
-      if (!capabilities.features.includes('weighted-accounting') || service.rules.ipLimit || service.rules.hwidLimit) throw new HttpError(409, 'Update the accounting agent and remove unsupported IP/HWID limits before selling this service.');
-    }
-  }
-  return { server, policy, service, passwordLength };
-}
-export async function storeAdmin(request: Request, env: Env) {
+export async function storeAdmin(request: Request, env: Env, reviewer = 'panel admin') {
   const path = new URL(request.url).pathname;
   const receiptPath = path.match(/^\/api\/store\/orders\/([a-f0-9-]{36})\/receipt$/);
   if (receiptPath && request.method === 'GET') {
-    const order = await env.DB.prepare('SELECT receipt FROM telegram_orders WHERE id=?').bind(receiptPath[1]).first<{ receipt: string }>();
+    const version = new URL(request.url).searchParams.get('v');
+    const order = await env.DB.prepare('SELECT receipt,receipt_version FROM telegram_orders WHERE id=?').bind(receiptPath[1]).first<{ receipt: string; receipt_version: number }>();
+    if (version && Number(version) !== order?.receipt_version) throw new HttpError(409, 'This receipt was replaced. Refresh Orders.');
     if (!order?.receipt) throw new HttpError(404, 'No receipt uploaded.');
     const { secrets } = await load(env), receipt = await decrypt<Receipt>(order.receipt, env.ENCRYPTION_KEY);
     const file = parseObject(await telegramCall(secrets.token, 'getFile', { file_id: receipt.fileId }));
-    if (typeof file.file_path !== 'string' || !/^[a-zA-Z0-9_/-]+\.(jpg|jpeg|png)$/.test(file.file_path) || file.file_path.includes('..')) throw new HttpError(502, 'Telegram did not return a supported receipt image.');
+    if (typeof file.file_path !== 'string' || !/^[a-zA-Z0-9_/-]+\.(jpg|jpeg|png)$/i.test(file.file_path) || file.file_path.includes('..')) throw new HttpError(502, 'Telegram did not return a supported receipt image.');
     let response: Response;
-    try { response = await fetch(`https://api.telegram.org/file/bot${secrets.token}/${file.file_path}`, { redirect: 'error', signal: AbortSignal.timeout(8000) }); } catch { throw new HttpError(502, 'Receipt could not be loaded. Review it in Telegram.'); }
+    try { response = await fetch(`https://api.telegram.org/file/bot${secrets.token}/${file.file_path}`, { redirect: 'manual', signal: AbortSignal.timeout(8000) }); } catch { throw new HttpError(502, 'Receipt could not be loaded. Review it in Telegram.'); }
     if (!response.ok) throw new HttpError(502, 'Receipt could not be loaded.');
     const content = await readLimited(response, 10 * 1024 * 1024), bytes = new Uint8Array(content), png = [137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => bytes[i] === b), jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
     if (!png && !jpeg) throw new HttpError(502, 'Unsupported receipt image.');
@@ -90,13 +49,20 @@ export async function storeAdmin(request: Request, env: Env) {
     if (input.token) secrets.token = input.token;
     if (changedToken && !sameBot) { secrets.hook = crypto.randomUUID().replaceAll('-', ''); delete secrets.botId; }
     if (config.enabled !== Boolean(row && JSON.parse(row.config).enabled)) throw new HttpError(400, 'Use Start or Pause to change store availability.');
-    for (const p of config.products) if (p.enabled) await target(env, p, false);
+    await checkCatalog(env, config, config.enabled);
     const next = { ...config, revision: config.revision + 1 };
     const result = await env.DB.prepare('INSERT INTO telegram_store(id,revision,config,secrets,username,webhook,connected) VALUES(1,?,?,?,\'\',\'\',0) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,config=excluded.config,secrets=excluded.secrets,username=CASE WHEN ? THEN \'\' ELSE telegram_store.username END,webhook=CASE WHEN ? THEN \'\' ELSE telegram_store.webhook END,connected=CASE WHEN ? THEN 0 ELSE telegram_store.connected END WHERE telegram_store.revision=? RETURNING id').bind(next.revision, JSON.stringify(next), await encrypt(secrets, env.ENCRYPTION_KEY), Number(changedToken && !sameBot), Number(changedToken && !sameBot), Number(changedToken && !sameBot), config.revision).first();
     if (!result) throw new HttpError(409, 'The store changed in another session. Reload before saving.');
     return output({ config: next });
   }
-  if (path === '/api/store/orders' && request.method === 'GET') return output((await env.DB.prepare("SELECT id,user_id,product_name,amount,status,created_at,paid_at,email,error,currency,payment_method,receipt_version,receipt!='' AS has_receipt FROM telegram_orders ORDER BY created_at DESC LIMIT 100").all()).results);
+  if (path === '/api/store/orders' && request.method === 'GET') {
+    const params = new URL(request.url).searchParams;
+    const page = Number(params.get('page') || 0);
+    if (!Number.isSafeInteger(page) || page < 0 || page > 1000000) throw new HttpError(400, 'Invalid page.');
+    const filter = params.get('review') === '1' ? "WHERE status='awaiting_approval'" : '';
+    return output((await env.DB.prepare(`SELECT id,user_id,product_name,amount,status,created_at,paid_at,email,error,currency,payment_method,receipt_version,reviewed_by,receipt!='' AS has_receipt,
+      1+COALESCE(json_array_length(snapshot,'$.additionalServices'),0) AS server_count FROM telegram_orders ${filter} ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET ?`).bind(page * 100).all()).results);
+  }
   const action = path.match(/^\/api\/store\/(test|connect|start|pause)$/);
   if (action && request.method === 'POST') {
     const { row, config, secrets } = await load(env);
@@ -108,7 +74,7 @@ export async function storeAdmin(request: Request, env: Env) {
         if (!config.starsEnabled && !config.transfer.enabled) throw new HttpError(400, 'Enable at least one payment method before opening sales.');
         if (!config.support.trim() || !config.terms.trim() || !config.products.some(p => p.enabled)) throw new HttpError(400, 'Add support details, purchase terms, and at least one active product.');
         try { validateStore(config); } catch (e) { throw new HttpError(400, (e as Error).message); }
-        for (const p of config.products.filter(p => p.enabled)) await target(env, p);
+        await checkCatalog(env, config, true);
       }
       const me = parseObject(await telegramCall(secrets.token, 'getMe'));
       if (!me.is_bot || !Number.isSafeInteger(me.id) || typeof me.username !== 'string') throw new HttpError(502, 'Telegram did not identify a valid bot.');
@@ -122,27 +88,22 @@ export async function storeAdmin(request: Request, env: Env) {
       return output({ connected: true });
     }
     // Keep the webhook active while paused, so already-paid orders still deliver.
-    await env.DB.prepare('UPDATE telegram_store SET config=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify({ ...config, enabled: false, revision: row.revision + 1 }), row.revision).run();
+    const paused = await env.DB.prepare('UPDATE telegram_store SET config=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify({ ...config, enabled: false, revision: row.revision + 1 }), row.revision).run();
+    if (!paused.meta.changes) throw new HttpError(409, 'Store settings changed. Refresh and pause again.');
     return output({ paused: true });
   }
   const orderAction = path.match(/^\/api\/store\/orders\/([a-f0-9-]{36})\/(retry|refund|approve|reject)$/);
   if (orderAction && request.method === 'POST') {
-    if (['approve', 'reject'].includes(orderAction[2])) { const body = await readJson<{ receiptVersion: number }>(request); if (!await reviewTransfer(env, orderAction[1], orderAction[2] === 'approve', 'panel admin', body.receiptVersion)) throw new HttpError(409, 'This receipt was already reviewed or replaced. Refresh Orders.'); return output({ success: true }); }
+    if (['approve', 'reject'].includes(orderAction[2])) { const body = await readJson<{ receiptVersion: number }>(request); if (!await reviewTransfer(env, orderAction[1], orderAction[2] === 'approve', reviewer, body.receiptVersion)) throw new HttpError(409, 'This receipt was already reviewed or replaced. Refresh Orders.'); return output({ success: true }); }
     if (orderAction[2] === 'retry') { await fulfillOrder(env, orderAction[1]); return output({ success: true }); }
     const order = await env.DB.prepare('SELECT * FROM telegram_orders WHERE id=?').bind(orderAction[1]).first<Order>();
     if (order?.payment_method === 'transfer') throw new HttpError(409, 'Return a card transfer through your bank and contact the buyer. BenX cannot refund a bank transfer automatically.');
     if (!order?.charge_id || !['paid', 'delivery_failed', 'refund_pending'].includes(order.status)) throw new HttpError(409, 'Only an undelivered paid order can be refunded.');
-    const claim = await env.DB.prepare("UPDATE telegram_orders SET status='refund_pending',lease_until=? WHERE id=? AND status IN ('paid','delivery_failed','refund_pending') AND lease_until<? RETURNING id").bind(Date.now() + 120000, order.id, Date.now()).first();
+    const claim = await env.DB.prepare("UPDATE telegram_orders SET status='refund_pending',lease_until=? WHERE id=? AND status IN ('paid','delivery_failed','refund_pending') AND lease_until<? RETURNING *").bind(Date.now() + 300000, order.id, Date.now()).first<Order>();
     if (!claim) throw new HttpError(409, 'This order is being processed.');
     try {
       const { secrets } = await load(env);
-      if (order.provision) {
-        const snapshot = JSON.parse(order.snapshot) as Snapshot, server = await env.DB.prepare('SELECT * FROM servers WHERE id=?').bind(snapshot.serverId).first<StoredServer>();
-        if (!server) throw new HttpError(409, 'Reconnect the server to disable generated access before refunding.');
-        const client = await decrypt<Client>(order.provision, env.ENCRYPTION_KEY);
-        await callRemoteJson(server, env, { path: `/panel/api/clients/update/${encodeURIComponent(client.email)}`, method: 'POST', body: { ...client, enable: false } });
-        await env.DB.prepare('DELETE FROM subscriptions WHERE server_id=? AND email=?').bind(server.id, client.email).run();
-      }
+      await revokeDelivery(env, claim);
       await telegramCall(secrets.token, 'refundStarPayment', { user_id: order.user_id, telegram_payment_charge_id: order.charge_id });
       await env.DB.prepare("UPDATE telegram_orders SET status='refunded',lease_until=0,error='' WHERE id=?").bind(order.id).run();
     }
@@ -161,7 +122,7 @@ async function acceptReceipt(env: Env, userId: number, message: NonNullable<Upda
     await telegramCall(token, 'sendMessage', { chat_id: userId, text: botText(config, 'receiptFormat') }); return;
   }
   const receipt = await encrypt({ fileId: file.file_id, document: Boolean(message.document) } satisfies Receipt, env.ENCRYPTION_KEY);
-  const order = await env.DB.prepare("UPDATE telegram_orders SET receipt=?,status='awaiting_approval',receipt_notified=0,receipt_version=receipt_version+1,error='' WHERE id=? AND user_id=? AND payment_method='transfer' AND status='awaiting_receipt' AND COALESCE(reviewed_at,created_at)>? RETURNING *").bind(receipt, session.order_id, userId, Date.now() - 86400000).first<Order>();
+  const order = await env.DB.prepare("UPDATE telegram_orders SET receipt=?,status='awaiting_approval',receipt_notified=0,notified_admins='[]',last_attempt_at=0,receipt_version=receipt_version+1,reviewed_by='',error='' WHERE id=? AND user_id=? AND payment_method='transfer' AND status='awaiting_receipt' AND COALESCE(reviewed_at,created_at)>? RETURNING *").bind(receipt, session.order_id, userId, Date.now() - 86400000).first<Order>();
   if (!order) return;
   await env.DB.prepare('DELETE FROM telegram_receipt_sessions WHERE user_id=? AND order_id=?').bind(userId, order.id).run();
   try { await telegramCall(token, 'sendMessage', { chat_id: userId, text: botText(config, 'received') }); } catch { /* The saved order remains visible through /myconfigs. */ }
@@ -169,20 +130,29 @@ async function acceptReceipt(env: Env, userId: number, message: NonNullable<Upda
 }
 async function notifyReceipt(env: Env, order: Order) {
   const { config, secrets } = await load(env), receipt = await decrypt<Receipt>(order.receipt, env.ENCRYPTION_KEY), fa = config.language === 'fa';
-  if (!config.transfer.adminIds.length || order.status !== 'awaiting_approval') return;
-  let notified = false;
-  for (const adminId of config.transfer.adminIds) { try { await telegramCall(secrets.token, receipt.document ? 'sendDocument' : 'sendPhoto', {
+  if (order.status !== 'awaiting_approval') return;
+  const notified = new Set<string>(JSON.parse(order.notified_admins));
+  const now = Date.now();
+  const claimed = await env.DB.prepare("UPDATE telegram_orders SET last_attempt_at=?,lease_until=? WHERE id=? AND receipt_version=? AND status='awaiting_approval' AND receipt_notified=0 AND lease_until<? RETURNING id").bind(now, now + 120000, order.id, order.receipt_version, now).first();
+  if (!claimed) return;
+  for (const adminId of config.transfer.adminIds) {
+    if (notified.has(adminId)) continue;
+    try { await telegramCall(secrets.token, receipt.document ? 'sendDocument' : 'sendPhoto', {
     chat_id: Number(adminId), [receipt.document ? 'document' : 'photo']: receipt.fileId, protect_content: true,
     caption: `${fa ? 'بررسی کارت به کارت' : 'Review card transfer'}\n${order.product_name} · ${order.id.slice(0, 8)}\n${storeAmount(order.amount, order.currency, config.language)}\nTelegram ID: ${order.user_id}\n${fa ? 'قبل از تأیید، واریز را در حساب بانکی بررسی کنید؛ عکس رسید اثبات پرداخت نیست.' : 'Check the bank transaction before approving. A receipt image is not proof of funds.'}`,
     reply_markup: { inline_keyboard: [[{ text: fa ? 'تأیید و تحویل ✅' : 'Approve & deliver ✅', callback_data: `approve:${order.id}:${order.receipt_version}` }, { text: fa ? 'رد رسید ❌' : 'Reject receipt ❌', callback_data: `reject:${order.id}:${order.receipt_version}` }]] },
-  }); notified = true; } catch { /* One blocked admin must not prevent another admin receiving the receipt. */ } }
-  if (!notified) throw new HttpError(502, 'Admin receipt notification pending.');
-  await env.DB.prepare("UPDATE telegram_orders SET receipt_notified=1,error='' WHERE id=? AND receipt=? AND status='awaiting_approval'").bind(order.id, order.receipt).run();
+    });
+      notified.add(adminId);
+    } catch { /* Keep trying only the admins that could not receive this receipt. */ }
+  }
+  const done = config.transfer.adminIds.length > 0 && config.transfer.adminIds.every(id => notified.has(id));
+  await env.DB.prepare("UPDATE telegram_orders SET receipt_notified=?,notified_admins=?,lease_until=0,error=? WHERE id=? AND receipt_version=? AND status='awaiting_approval'")
+    .bind(Number(done), JSON.stringify([...notified]), done ? '' : 'Admin notification pending. Check admin IDs and make sure each admin started this bot.', order.id, order.receipt_version).run();
 }
 async function reviewTransfer(env: Env, id: string, approve: boolean, reviewer: string, version: number) {
   if (!Number.isSafeInteger(version) || version < 1 || !/^[a-f0-9-]{36}$/.test(id)) throw new HttpError(400, 'Invalid order.');
   const { config, secrets } = await load(env);
-  const order = await env.DB.prepare("UPDATE telegram_orders SET status=?,paid_at=?,reviewed_by=?,reviewed_at=?,error=? WHERE id=? AND payment_method='transfer' AND status='awaiting_approval' AND receipt!='' AND receipt_version=? RETURNING *").bind(approve ? 'paid' : 'awaiting_receipt', approve ? Date.now() : null, reviewer, Date.now(), approve ? '' : 'Receipt rejected. Waiting for a new receipt.', id, version).first<Order>();
+  const order = await env.DB.prepare("UPDATE telegram_orders SET status=?,lease_until=0,last_attempt_at=0,paid_at=?,reviewed_by=?,reviewed_at=?,error=? WHERE id=? AND payment_method='transfer' AND status='awaiting_approval' AND receipt!='' AND receipt_version=? RETURNING *").bind(approve ? 'paid' : 'awaiting_receipt', approve ? Date.now() : null, reviewer, Date.now(), approve ? '' : 'Receipt rejected. Waiting for a new receipt.', id, version).first<Order>();
   if (!order) return false; // A replayed or concurrent approval cannot provision twice.
   if (approve) await fulfillOrder(env, order.id);
   else await telegramCall(secrets.token, 'sendMessage', { chat_id: order.user_id, text: botText(config, 'rejected'), reply_markup: { inline_keyboard: [[{ text: botText(config, 'resubmit'), callback_data: `receipt:${order.id}` }]] } });
@@ -194,12 +164,9 @@ async function processUpdate(env: Env, update: Update) {
   if (query) {
     const order = await env.DB.prepare('SELECT * FROM telegram_orders WHERE id=?').bind(query.invoice_payload).first<Order>();
     const snapshot = order ? JSON.parse(order.snapshot) as Snapshot : null;
-    const current = config.starsEnabled && snapshot && config.products.find(p => p.id === snapshot.product.id && p.enabled && p.price === order!.amount && p.serverId === snapshot.serverId && p.serviceId === snapshot.service.id);
-    const livePolicy = snapshot ? await policyFor(env, snapshot.serverId) : null;
-    const sameService = snapshot && JSON.stringify(livePolicy?.services.find(s => s.id === snapshot.service.id)) === JSON.stringify(snapshot.service);
-    const activeServer = snapshot && await env.DB.prepare('SELECT enabled FROM servers WHERE id=?').bind(snapshot.serverId).first<{ enabled: number }>();
-    const hasFormat = snapshot && snapshot.service.formats.some(f => livePolicy?.subscriptions[f]?.enabled !== false);
-    const ok = Boolean(config.enabled && current && sameService && hasFormat && activeServer?.enabled && order && order.status === 'pending' && Date.now() - order.created_at < 3600000 && matchesPayment(order, query, query.from.id));
+    const ok = Boolean(config.enabled && config.starsEnabled && order && snapshot && order.status === 'pending'
+      && Date.now() - order.created_at < 3600000 && matchesPayment(order, query, query.from.id)
+      && await invoiceCurrent(env, config, snapshot, order.amount));
     await telegramCall(secrets.token, 'answerPreCheckoutQuery', { pre_checkout_query_id: query.id, ok, ...(!ok ? { error_message: botText(config, 'expiredInvoice') } : {}) }); return;
   }
   const message = update.message, callback = update.callback_query;
@@ -208,14 +175,23 @@ async function processUpdate(env: Env, update: Update) {
   const payment = message?.successful_payment;
   if (payment) {
     const order = await env.DB.prepare('SELECT * FROM telegram_orders WHERE id=?').bind(payment.invoice_payload).first<Order>();
-    if (!order || !matchesPayment(order, payment, userId!) || typeof payment.telegram_payment_charge_id !== 'string' || !payment.telegram_payment_charge_id || payment.telegram_payment_charge_id.length > 256) throw new HttpError(400, 'Payment does not match its order.');
+    // An invoice can expire locally while a successful_payment update waits in the
+    // durable queue. Honour settled payments without reopening checkout.
+    const payable = order?.status === 'expired' ? { ...order, status: 'pending' } : order;
+    if (!order || !payable || !matchesPayment(payable, payment, userId!) || typeof payment.telegram_payment_charge_id !== 'string' || !payment.telegram_payment_charge_id || payment.telegram_payment_charge_id.length > 256) throw new HttpError(400, 'Payment does not match its order.');
     if (order.charge_id && order.charge_id !== payment.telegram_payment_charge_id) throw new HttpError(409, 'This order already has another payment.');
-    await env.DB.prepare("UPDATE telegram_orders SET status='paid',paid_at=?,charge_id=? WHERE id=? AND status='pending'").bind(Date.now(), payment.telegram_payment_charge_id, order.id).run();
+    if (!order.charge_id) {
+      const settled = await env.DB.prepare("UPDATE OR IGNORE telegram_orders SET status='paid',paid_at=?,charge_id=? WHERE id=? AND status IN ('pending','expired') AND charge_id IS NULL RETURNING id").bind(Date.now(), payment.telegram_payment_charge_id, order.id).first();
+      if (!settled) return; // A simultaneous update or a charge already associated with another order.
+    }
     // Persist payment before delivery; failures are recoverable through Orders and the scheduled queue.
     await fulfillOrder(env, order.id); return;
   }
   const data = callback?.data ?? message?.text?.split(' ')[0] ?? '/start';
-  if (callback) await telegramCall(secrets.token, 'answerCallbackQuery', { callback_query_id: callback.id });
+  if (callback) {
+    try { await telegramCall(secrets.token, 'answerCallbackQuery', { callback_query_id: callback.id }); }
+    catch { /* A callback spinner may have expired. The signed action still needs handling. */ }
+  }
   if (data === '/id') { await send(chat.id, `${botText(config, 'idLabel')}: ${userId}`); return; }
   if (data.startsWith('approve:') || data.startsWith('reject:')) {
     if (!config.transfer.adminIds.includes(String(userId))) { await send(chat.id, config.language === 'fa' ? 'فقط مدیر مجاز می‌تواند پرداخت را بررسی کند.' : 'Only an authorized admin can review payments.'); return; }
@@ -232,14 +208,38 @@ async function processUpdate(env: Env, update: Update) {
   }
   if (['support', '/support', '/paysupport'].includes(data)) { await send(chat.id, config.support || botText(config, 'noSupport')); return; }
   if (['terms', '/terms'].includes(data)) { await send(chat.id, config.terms || botText(config, 'noTerms')); return; }
-  if (['configs', '/myconfigs'].includes(data)) {
-    const rows = (await env.DB.prepare("SELECT * FROM telegram_orders WHERE user_id=? AND status IN ('paid','processing','delivery_failed','delivered','awaiting_receipt','awaiting_approval') ORDER BY created_at DESC LIMIT 10").bind(userId).all<Order>()).results;
+  if (data.startsWith('retrieve:')) {
+    const found = await env.DB.prepare("SELECT * FROM telegram_orders WHERE user_id=? AND id=? AND status='delivered'").bind(userId, data.slice(9)).first<Order>();
+    if (found) await sendDelivery(env, found, secrets.token);
+    else await send(chat.id, botText(config, 'noPurchases'));
+    return;
+  }
+  if (['configs', '/myconfigs'].includes(data) || /^configs:\d{1,6}$/.test(data)) {
+    const offset = Number(data.split(':')[1] || 0);
+    const rows = (await env.DB.prepare("SELECT * FROM telegram_orders WHERE user_id=? AND status IN ('paid','processing','delivery_failed','delivered','awaiting_receipt','awaiting_approval') ORDER BY created_at DESC,id DESC LIMIT 11 OFFSET ?").bind(userId, offset).all<Order>()).results;
+    if (rows.length > 1 || offset > 0) {
+      const fa = config.language === 'fa';
+      const buttons = rows.slice(0, 10).map(row => {
+        const status = row.status === 'delivered' ? 'QR' : row.status === 'awaiting_receipt' ? botText(config, 'sendReceipt') : row.status === 'awaiting_approval' ? botText(config, 'reviewing') : botText(config, 'pendingDelivery');
+        const action = row.status === 'delivered' ? 'retrieve:' : row.status === 'awaiting_receipt' ? 'receipt:' : 'status:';
+        return [{ text: `${row.product_name} · ${row.id.slice(0, 8)} · ${status.slice(0, 40)}`, callback_data: action + row.id }];
+      });
+      if (rows.length > 10) buttons.push([{ text: fa ? 'سفارش‌های قبلی' : 'Older orders', callback_data: 'configs:' + (offset + 10) }]);
+      if (offset > 0) buttons.push([{ text: fa ? 'سفارش‌های جدیدتر' : 'Newer orders', callback_data: 'configs:' + Math.max(0, offset - 10) }]);
+      await send(chat.id, config.configsLabel, { reply_markup: { inline_keyboard: buttons } }); return;
+    }
     if (!rows.length) await send(chat.id, botText(config, 'noPurchases'));
     for (const row of rows) {
-      if (row.status === 'delivered') await send(chat.id, await decrypt<string>(row.delivery, env.ENCRYPTION_KEY), { protect_content: true });
+      if (row.status === 'delivered') await sendDelivery(env, row, secrets.token);
       else if (['awaiting_receipt', 'awaiting_approval'].includes(row.status)) await send(chat.id, `${row.product_name} · ${row.id.slice(0, 8)}\n${storeAmount(row.amount, row.currency, config.language)}\n${row.status === 'awaiting_approval' ? botText(config, 'reviewing') : botText(config, 'waitingReceipt')}`, { ...(row.status === 'awaiting_receipt' ? { reply_markup: { inline_keyboard: [[{ text: botText(config, 'sendReceipt'), callback_data: `receipt:${row.id}` }]] } } : {}) });
       else await send(chat.id, `${row.product_name}\n${botText(config, 'pendingDelivery')}\n${config.support}`);
     } return;
+  }
+  if (data.startsWith('status:')) {
+    const order = await env.DB.prepare('SELECT * FROM telegram_orders WHERE user_id=? AND id=?').bind(userId, data.slice(7)).first<Order>();
+    if (order?.status === 'delivered') await sendDelivery(env, order, secrets.token);
+    else if (order) await send(chat.id, `${order.product_name} · ${order.id.slice(0, 8)}\n${storeAmount(order.amount, order.currency, config.language)}\n${order.status === 'awaiting_approval' ? botText(config, 'reviewing') : order.paid_at ? botText(config, 'pendingDelivery') : botText(config, 'waitingReceipt')}\n${config.support}`);
+    return;
   }
   if (!config.enabled) { await send(chat.id, botText(config, 'paused')); return; }
   if (data === 'plans') {
@@ -248,87 +248,51 @@ async function processUpdate(env: Env, update: Update) {
   }
   if (data.startsWith('product:')) {
     const p = config.products.find(p => p.id === data.slice(8) && p.enabled); if (!p) { await send(chat.id, botText(config, 'planGone')); return; }
-    await send(chat.id, `${p.name}\n${p.description}${config.starsEnabled ? `\n${storeAmount(p.price, 'XTR', config.language)}` : ''}\n\n${config.terms}`, { reply_markup: { inline_keyboard: [...(config.starsEnabled ? [[{ text: botText(config, 'pay'), callback_data: `buy:${p.id}` }]] : []), ...(config.transfer.enabled ? [[{ text: `${botText(config, 'transferLabel')} · ${storeAmount(p.transferPrice!, config.transfer.currency, config.language)}`, callback_data: `transfer:${p.id}` }]] : []), [{ text: botText(config, 'back'), callback_data: 'plans' }]] } }); return;
+    let details: string;
+    try { details = bundleDetails(await offerServices(env, p, false), config.language); }
+    catch { await send(chat.id, botText(config, 'planGone')); return; }
+    const summary = [p.name, p.description, details, productPrices(p, config)].join('\n');
+    if (summary.length + config.terms.length + 2 > 4096) await send(chat.id, summary);
+    await send(chat.id, summary.length + config.terms.length + 2 > 4096 ? config.terms : summary + '\n\n' + config.terms, { reply_markup: { inline_keyboard: [...(config.starsEnabled ? [[{ text: botText(config, 'pay'), callback_data: `buy:${p.id}` }]] : []), ...(config.transfer.enabled ? [[{ text: `${botText(config, 'transferLabel')} · ${storeAmount(p.transferPrice!, config.transfer.currency, config.language)}`, callback_data: `transfer:${p.id}` }]] : []), [{ text: botText(config, 'back'), callback_data: 'plans' }]] } }); return;
   }
   if (data.startsWith('buy:') || data.startsWith('transfer:')) {
     const manual = data.startsWith('transfer:'); if (!manual && !config.starsEnabled) { await send(chat.id, botText(config, 'starsOff')); return; } if (manual && !config.transfer.enabled) { await send(chat.id, botText(config, 'transferOff')); return; }
     const p = config.products.find(p => p.id === data.slice(manual ? 9 : 4) && p.enabled); if (!p) { await send(chat.id, botText(config, 'planGone')); return; }
     const pending = await env.DB.prepare("SELECT COUNT(*) AS n FROM telegram_orders WHERE user_id=? AND status IN ('pending','awaiting_receipt','awaiting_approval') AND created_at>?").bind(userId, Date.now() - 3600000).first<{ n: number }>();
     if ((pending?.n || 0) >= 3) { await send(chat.id, botText(config, 'invoiceLimit')); return; }
-    const ready = await target(env, p), id = crypto.randomUUID();
-    await env.DB.prepare('INSERT OR IGNORE INTO telegram_orders(id,update_key,user_id,product_name,amount,created_at,email,snapshot,status,currency,payment_method) VALUES(?,?,?,?,?,?,?,?,?,?,?)').bind(id, update.update_id, userId, p.name, manual ? p.transferPrice! : p.price, Date.now(), `store-${id}`, JSON.stringify({ terms: config.terms, product: p, service: ready.service, serverId: ready.server.id, ...(manual ? { transfer: config.transfer } : {}) }), manual ? 'awaiting_receipt' : 'pending', manual ? config.transfer.currency : 'XTR', manual ? 'transfer' : 'stars').run();
+    let services;
+    try { services = await offerServices(env, p, true); }
+    catch { await send(chat.id, botText(config, 'unavailable')); return; }
+    const id = crypto.randomUUID();
+    const snapshot: Snapshot = { terms: config.terms, product: p, service: services[0], serverId: p.serverId,
+      additionalServices: services.slice(1), ...(manual ? { transfer: config.transfer } : {}) };
+    await env.DB.prepare('INSERT OR IGNORE INTO telegram_orders(id,update_key,user_id,product_name,amount,created_at,email,snapshot,status,currency,payment_method) VALUES(?,?,?,?,?,?,?,?,?,?,?)').bind(id, update.update_id, userId, p.name, manual ? p.transferPrice! : p.price, Date.now(), `store-${id}`, JSON.stringify(snapshot), manual ? 'awaiting_receipt' : 'pending', manual ? config.transfer.currency : 'XTR', manual ? 'transfer' : 'stars').run();
     const order = await env.DB.prepare('SELECT * FROM telegram_orders WHERE update_key=?').bind(update.update_id).first<Order>();
-    if (!order || !['pending', 'awaiting_receipt'].includes(order.status)) return;
+    if (!order || order.user_id !== userId || order.status !== (manual ? 'awaiting_receipt' : 'pending')) return;
     if (manual) {
-      const transfer = (JSON.parse(order.snapshot) as Snapshot & { transfer: StoreConfig['transfer'] }).transfer;
+      const transfer = (JSON.parse(order.snapshot) as Snapshot).transfer!;
       const card = transfer.cardNumber.match(/.{1,4}/g)!.join(' ');
       await send(chat.id, `${p.name} · ${order.id.slice(0, 8)}\n${botText(config, 'amount')}: ${storeAmount(order.amount, order.currency, config.language)}\n${botText(config, 'card')}: \u2066${card}\u2069\n${transfer.cardHolder} · ${transfer.bankName}\n\n${transfer.instructions}\n${botText(config, 'consent')}`, { reply_markup: { inline_keyboard: [[{ text: botText(config, 'sendReceipt'), callback_data: `receipt:${order.id}` }]] } }); return;
     }
-    await telegramCall(secrets.token, 'sendInvoice', { chat_id: chat.id, title: p.name, description: p.description, payload: order.id, provider_token: '', currency: 'XTR', prices: [{ label: p.name, amount: p.price }], start_parameter: `order_${order.id.replaceAll('-', '')}` }); return;
+    await telegramCall(secrets.token, 'sendInvoice', { chat_id: chat.id, title: order.product_name, description: (JSON.parse(order.snapshot) as Snapshot).product.description, payload: order.id, provider_token: '', currency: 'XTR', prices: [{ label: order.product_name, amount: order.amount }], start_parameter: `order_${order.id.replaceAll('-', '')}` }); return;
   }
   await send(chat.id, config.welcome, { reply_markup: keyboard(config) });
 }
 export async function fulfillOrder(env: Env, id: string) {
-  const now = Date.now(), order = await env.DB.prepare("UPDATE telegram_orders SET status='processing',lease_until=?,error='' WHERE id=? AND (status IN ('paid','delivery_failed') OR status='processing' AND lease_until<?) AND lease_until<? RETURNING *").bind(now + 300000, id, now, now).first<Order>();
+  const now = Date.now();
+  const order = await env.DB.prepare("UPDATE telegram_orders SET status='processing',lease_until=?,last_attempt_at=?,error='' WHERE id=? AND status IN ('paid','delivery_failed','processing') AND lease_until<? RETURNING *").bind(now + 300000, now, id, now).first<Order>();
   if (!order) return;
   try {
     const { config, secrets, row } = await load(env);
-    // Retrying a confirmed config delivery only resends the same private links.
-    let delivery = order.delivery ? await decrypt<string>(order.delivery, env.ENCRYPTION_KEY) : '';
-    if (!delivery) {
-      const snapshot = JSON.parse(order.snapshot) as Snapshot, { server, service, passwordLength } = await target(env, snapshot.product);
-      if (JSON.stringify(service) !== JSON.stringify(snapshot.service)) throw new HttpError(409, 'The purchased service changed. Restore its rules or refund this undelivered order.');
-      let client: Client;
-      if (order.provision) client = await decrypt<Client>(order.provision, env.ENCRYPTION_KEY);
-      else {
-        const identityUuid = crypto.randomUUID();
-        client = { email: order.email, id: identityUuid, uuid: identityUuid, password: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(passwordLength)))), enable: false, expiryTime: 0, tgId: order.user_id, subId: crypto.randomUUID().replaceAll('-', ''), flow: '', security: 'auto', ...serviceClientFields(service, true) };
-        await env.DB.prepare('UPDATE telegram_orders SET provision=? WHERE id=?').bind(await encrypt(client, env.ENCRYPTION_KEY), id).run();
-      }
-      // A deterministic client name plus persisted credentials prevents double provisioning after timeouts.
-      const directory = await callRemoteJson(server, env, { path: '/panel/api/clients/list', method: 'GET' }) as unknown[];
-      if (!Array.isArray(directory)) throw new HttpError(502, 'The server client directory is unavailable.');
-      const existing = directory.map(d => parseObject(parseObject(d).client || d)).find(c => c.email === client.email);
-      if (existing && ((existing.uuid || existing.id) !== client.id || existing.subId !== client.subId)) throw new HttpError(409, 'Client identity conflict. Review this order before retrying.');
-      if (!existing) await callRemoteJson(server, env, { path: '/panel/api/clients/add', method: 'POST', body: { client, inboundIds: service.inbounds.map(i => i.inboundId) } });
-      let synced = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const policy = await policyFor(env, server.id);
-        try {
-          const rule = { serviceId: service.id, multiplier: 1, overrides: Object.fromEntries(service.inbounds.map(i => [i.inboundId, i.multiplier])) };
-          const managed = await managedRow(env, server.id);
-          if (!managed || JSON.stringify(policy.clients[client.email]) !== JSON.stringify(rule)) {
-            const result = await policyRoute(new Request('https://benx.local/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...policy, clients: { ...policy.clients, [client.email]: rule } }) }), env, server);
-            const value = await result.json() as { syncError: string }; if (value.syncError && !managed) throw new HttpError(502, 'Server has not confirmed the service rules.');
-          }
-          if (managed) { await reconcileServer(env, server, undefined, true); const applied = await managedRow(env, server.id); if (applied?.phase !== 'synced' || applied.applied_revision !== applied.revision) throw new HttpError(502, 'Saved service rules are waiting for server confirmation. Delivery will retry.'); }
-          synced = true; break;
-        } catch (e) { if (!(e instanceof HttpError) || e.status !== 409 || attempt === 2) throw e; }
-      }
-      if (!synced) throw new HttpError(409, 'Service rules could not be saved.');
-      await callRemoteJson(server, env, { path: `/panel/api/clients/update/${encodeURIComponent(client.email)}`, method: 'POST', body: { ...client, enable: true } });
-      const token = await issueStoreSubscription(env, server, client.email, client.subId!);
-      const policy = await policyFor(env, server.id);
-      const root = policy.subscriptionOrigin || new URL(row.webhook).origin, links: string[] = [];
-      for (const format of service.formats.filter(f => policy.subscriptions[f]?.enabled !== false)) {
-        const url = `${root}/sub/${token}/${format}`;
-        // Confirm this format can actually be rendered before offering it to the buyer.
-        try { await publicSubscription(new Request(url), env); links.push(`${formatNames[format]}:\n${url}`); } catch { /* Unrepresentable transports are omitted, never advertised as working. */ }
-      }
-      if (!links.length) { await callRemoteJson(server, env, { path: `/panel/api/clients/update/${encodeURIComponent(client.email)}`, method: 'POST', body: { ...client, enable: false } }); throw new HttpError(409, 'No subscription format can render this service.'); }
-      links.unshift(botText(config, 'page') + ':\n' + root + '/sub/' + token + '/page');
-      delivery = `${config.thankYou}\n\n${order.product_name}\n${service.rules.quotaGB || '∞'} ${config.language === 'fa' ? 'گیگابایت' : 'GB'} · ${service.rules.expiryDays || '∞'} ${config.language === 'fa' ? 'روز' : 'days'}\n\n${links.join('\n\n')}`;
-      await env.DB.prepare('UPDATE telegram_orders SET delivery=? WHERE id=?').bind(await encrypt(delivery, env.ENCRYPTION_KEY), id).run();
-    }
-    await telegramCall(secrets.token, 'sendMessage', { chat_id: order.user_id, text: delivery, protect_content: true });
-    await env.DB.prepare("UPDATE telegram_orders SET status='delivered',lease_until=0,error='' WHERE id=?").bind(id).run();
+    const deliveries = await prepareDelivery(env, order, config, row.webhook);
+    await sendDelivery(env, order, secrets.token, deliveries);
+    await env.DB.prepare("UPDATE telegram_orders SET status='delivered',lease_until=0,error='' WHERE id=? AND status='processing' AND lease_until=?").bind(id, order.lease_until).run();
   } catch (e) {
-    await env.DB.prepare("UPDATE telegram_orders SET status='delivery_failed',lease_until=0,error=? WHERE id=?").bind(e instanceof HttpError ? e.message : 'Delivery failed. Check the server and retry.', id).run();
-    // A paid order stays durable even when the remote server or Telegram is unavailable.
+    await env.DB.prepare("UPDATE telegram_orders SET status='delivery_failed',lease_until=0,error=? WHERE id=? AND status='processing' AND lease_until=?").bind(e instanceof HttpError ? e.message : 'Delivery failed. Check the server and retry.', id, order.lease_until).run();
   }
 }
 async function consumeUpdate(env: Env, id: number) {
-  const row = await env.DB.prepare("UPDATE telegram_updates SET status='processing',lease_until=? WHERE id=? AND status!='done' AND lease_until<? RETURNING payload,created_at").bind(Date.now() + 120000, id, Date.now()).first<{ payload: string; created_at: number }>();
+  const row = await env.DB.prepare("UPDATE telegram_updates SET status='processing',lease_until=?,last_attempt_at=? WHERE id=? AND status!='done' AND lease_until<? RETURNING payload,created_at").bind(Date.now() + 120000, Date.now(), id, Date.now()).first<{ payload: string; created_at: number }>();
   if (!row) return;
   try {
     const update = await decrypt<Update>(row.payload, env.ENCRYPTION_KEY);
@@ -353,11 +317,11 @@ export async function telegramWebhook(request: Request, env: Env, ctx: Execution
 }
 export async function retryStoreQueue(env: Env) {
   const row = await saved(env); if (!row?.connected) return;
-  const updates = (await env.DB.prepare("SELECT id FROM telegram_updates WHERE status!='done' AND lease_until<? ORDER BY created_at LIMIT 3").bind(Date.now()).all<{ id: number }>()).results;
+  const updates = (await env.DB.prepare("SELECT id FROM telegram_updates WHERE status!='done' AND lease_until<? ORDER BY last_attempt_at,created_at LIMIT 3").bind(Date.now()).all<{ id: number }>()).results;
   for (const update of updates) { try { await consumeUpdate(env, update.id); } catch { /* Leave queued for the next scheduled run. */ } }
-  const receipts = (await env.DB.prepare("SELECT * FROM telegram_orders WHERE status='awaiting_approval' AND receipt_notified=0 ORDER BY created_at LIMIT 2").all<Order>()).results;
+  const receipts = (await env.DB.prepare("SELECT * FROM telegram_orders WHERE status='awaiting_approval' AND receipt_notified=0 AND lease_until<? ORDER BY last_attempt_at,created_at LIMIT 2").bind(Date.now()).all<Order>()).results;
   for (const receipt of receipts) { try { await notifyReceipt(env, receipt); } catch { /* Retry notifications on the next scheduled run. */ } }
-  const orders = (await env.DB.prepare("SELECT id FROM telegram_orders WHERE status IN ('paid','delivery_failed','processing') AND lease_until<? ORDER BY created_at LIMIT 2").bind(Date.now()).all<{ id: string }>()).results;
+  const orders = (await env.DB.prepare("SELECT id FROM telegram_orders WHERE status IN ('paid','delivery_failed','processing') AND lease_until<? ORDER BY last_attempt_at,created_at LIMIT 2").bind(Date.now()).all<{ id: string }>()).results;
   for (const order of orders) await fulfillOrder(env, order.id);
   await env.DB.prepare('DELETE FROM telegram_receipt_sessions WHERE expires_at<?').bind(Date.now()).run();
   await env.DB.batch([env.DB.prepare("DELETE FROM telegram_updates WHERE status='done' AND created_at<?").bind(Date.now() - 7 * 86400000), env.DB.prepare("UPDATE telegram_orders SET status='expired' WHERE status IN ('pending','awaiting_receipt') AND COALESCE(reviewed_at,created_at)<?").bind(Date.now() - 86400000)]);

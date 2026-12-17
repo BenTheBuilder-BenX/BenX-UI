@@ -96,6 +96,13 @@ export function validateUrl(input: string): string {
   if (decoded.includes('\\') || /(?:^|\/)\.\.?($|\/)/.test(decoded)) throw new HttpError(400, 'Invalid panel base path.');
   return url.toString().replace(/\/?$/, '/');
 }
+export function publicEndpoint(input: unknown) {
+  const host = typeof input === 'string' ? input.trim().toLowerCase().replace(/^\[|\]$/g, '') : '';
+  if (isPublicIp(host)) return host;
+  if (host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host)) throw new HttpError(400, 'Enter a public IP address or hostname without a port or path.');
+  validateUrl('https://' + host);
+  return host;
+}
 export async function verifyPublicDns(url: string): Promise<void> {
   const hostname = new URL(validateUrl(url)).hostname.replace(/^\[|\]$/g, '');
   if (isIP(hostname)) return;

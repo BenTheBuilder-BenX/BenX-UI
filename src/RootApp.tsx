@@ -5,7 +5,7 @@ import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { FeatureGuide } from './components/FeatureGuide';
 import { PageBoundary } from './components/PageBoundary';
 import { workspace } from '../shared/workspaces';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Bell, ChevronDown, Cloud, Code2, DatabaseBackup, Plus, FlaskConical, LogIn, LogOut, Menu, Moon, RefreshCw, Search, ShieldCheck, Sparkles, Sun, Terminal, Users, X } from 'lucide-react';
 import type { Inbound, Server, Status, RemoteRequest, ServerCapabilities } from '../shared/types';
 import { PanelContext, type Page } from './context';
@@ -53,7 +53,8 @@ export default function RootApp({ administrator = false, signedIn = false, manag
   const loadMode=useCallback(async()=>{if(!signedIn){setModeVersion(1);return;}try{const r=await api<{mode:'manual'|'automatic';version:number}>('/operation-mode');setOperationMode(r.mode);setModeVersion(r.version);setModeError('');}catch(e){setModeError((e as Error).message);}},[signedIn]);
   useEffect(()=>{void loadMode();const focused=()=>{if(!document.hidden)void loadMode();};window.addEventListener('focus',focused);return()=>window.removeEventListener('focus',focused);},[loadMode]);
   const [page, setPage] = useState<Page>(getPage);
-  useEffect(() => { window.scrollTo(0, 0); }, [page]);
+  const [opening, startNavigation] = useTransition();
+  useLayoutEffect(() => { window.scrollTo(0, 0); }, [page]);
   const [demo, setDemo] = useState(import.meta.env.DEV && !signedIn);
   const authenticated = signedIn;
   const [realServers, setRealServers] = useState<Server[]>([]), [selected, setSelected] = useState(signedIn ? '' : demoServers[0]?.id ?? '');
@@ -66,16 +67,29 @@ export default function RootApp({ administrator = false, signedIn = false, manag
   const demoPolicies = useRef<Record<string, ServerPolicy>>({});
   const [theme, setTheme] = useState(readPreference('benx-theme') ?? 'light'), [search, setSearch] = useState(''), [mobileNav, setMobileNav] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const menuRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const mobile = matchMedia('(max-width:780px)');
+    const reset = () => setMobileNav(false);
+    mobile.addEventListener('change', reset);
+    return () => mobile.removeEventListener('change', reset);
+  }, []);
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
-      if (event.key === 'Escape') setMobileNav(false);
+      if (event.key === 'Escape' && mobileNav) {
+        setMobileNav(false);
+        menuRef.current?.focus({ preventScroll: true });
+      }
       if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || target.closest('input, textarea, select, [contenteditable="true"]')) return;
-      event.preventDefault(); setMobileNav(true); searchRef.current?.focus();
+      if (document.querySelector('[aria-modal=true]')) return;
+      event.preventDefault();
+      if (matchMedia('(max-width:780px)').matches) setMobileNav(true);
+      requestAnimationFrame(() => searchRef.current?.focus());
     };
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
-  }, []);
+  }, [mobileNav]);
   const [aiOpen, setAiOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false), [editServer, setEditServer] = useState<Server>();
   const cadence = useRef({ refreshed: 0, capabilities: 0, phase: '', revision: 0, requested: 0 });
@@ -112,7 +126,11 @@ export default function RootApp({ administrator = false, signedIn = false, manag
     setNotifications(n => [...n.slice(-3), { id, message, error: isError }]);
     setTimeout(() => setNotifications(n => n.filter(t => t.id !== id)), 6000);
   }, []);
-  const navigate = useCallback((next: Page) => { setPage(next); location.hash = next; setMobileNav(false); }, []);
+  const navigate = useCallback((next: Page) => {
+    setMobileNav(false);
+    startNavigation(() => setPage(next));
+    location.hash = next;
+  }, [startNavigation]);
   const reloadServers = useCallback(async () => { const list = await api<Server[]>('/servers'); setRealServers(list); setServersReady(true); return list; }, []);
   const remote = useCallback(async <T,>(input: RemoteRequest): Promise<T> => {
     if (demo) return structuredClone(runDemo(input, data.current, server.kind === 'server')) as T;
@@ -188,9 +206,9 @@ export default function RootApp({ administrator = false, signedIn = false, manag
   }, [demo, server.id, refresh,operationMode,modeVersion]);
   useEffect(()=>{const saved=(event:Event)=>{const d=(event as CustomEvent<{serverId:string;revision:number;pending:boolean}>).detail;if(d.serverId!==server.id)return;setManagedStatus(m=>m?{...m,revision:d.revision,phase:d.pending?'pending':m.phase}:m);cadence.current.revision=d.revision;cadence.current.phase=d.pending?'pending':cadence.current.phase;};window.addEventListener('benx:configuration-saved',saved);return()=>window.removeEventListener('benx:configuration-saved',saved);},[server.id]);
   const applyBatch=async()=>{setSyncBusy(true);try{const current=await api<ManagedStatus>(`/servers/${server.id}/control?summary=1`);if(!await confirm('Apply saved batch?', 'Apply all saved changes for this server in one final configuration. Active connections may restart.',false))return;await api(`/servers/${server.id}/control`,'POST',{action:'sync',revision:current.revision});await refresh(false);toast('Saved batch submitted. Running jobs continue if you close the browser.');}catch(e){toast((e as Error).message,true);}finally{setSyncBusy(false);}};
-  useEffect(() => { document.documentElement.dataset.theme = theme; writePreference('benx-theme', theme); }, [theme]);
+  useLayoutEffect(() => { document.documentElement.dataset.theme = theme; writePreference('benx-theme', theme); }, [theme]);
   useEffect(() => {
-    const handler = () => setPage(getPage()); window.addEventListener('hashchange', handler);
+    const handler = () => { setMobileNav(false); startNavigation(() => setPage(getPage())); }; window.addEventListener('hashchange', handler);
     let alive = true;
     if (signedIn) void reloadServers().then(list => {
       if (alive) { setDemo(false); setSelected(list[0]?.id ?? ''); }
@@ -238,11 +256,13 @@ export default function RootApp({ administrator = false, signedIn = false, manag
       case 'audit': return <AuditLog />;
     }
   };
-  if (!demo && !serversReady) return <div className="member-shell"><Notice tone={error ? 'error' : 'info'}>{error || (translateUI("Loading your servers…"))}{error && <Button onClick={() => location.reload()}>{translateUI("Retry")}</Button>}</Notice></div>;
+  if (!demo && !serversReady) return error
+    ? <div className="member-shell"><Notice tone="error">{error} <Button onClick={() => location.reload()}>{translateUI("Retry")}</Button></Notice></div>
+    : <div className="workspace-loading" role="status">{translateUI("Loading your servers…")}</div>;
   return <PanelContext.Provider value={{ administrator, demo, authenticated, servers, server, status, inbounds, online, capabilities, policy, policyReady, policyError, savePolicy, samples, loading, error, lastUpdated, navigate, selectServer: setSelected, remote, operationMode, refresh: () => refresh(operationMode === "automatic", true), refreshLive: () => refresh(true), toast, confirm, openConnect, reloadServers, setDemo: changeDemo, signIn: () => location.assign(["owner", "legacy"].includes(workspace(location.pathname).kind) ? "/sign-in" : location.pathname) }}>
     <div className="app-shell"><a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById('main-content')?.focus(); }}>{translateUI("Skip to content")}</a>
-      {mobileNav && <div className="sidebar-scrim" onClick={() => setMobileNav(false)} />}
-      <aside className={`sidebar ${mobileNav ? 'visible' : ''}`}>
+      <div className={`sidebar-scrim${mobileNav ? ' visible' : ''}`} aria-hidden="true" onClick={() => setMobileNav(false)} />
+      <aside id="panel-navigation" className={`sidebar ${mobileNav ? 'visible' : ''}`}>
         <a href="#overview" className="brand" onClick={() => navigate('overview')}><span className="brand-icon">B<span>×</span></span><span>{translateUI("BenX")}<span className="brand-ui">{translateUI("-UI")}</span></span></a>
         <div className="nav-search"><Search size={15} /><input ref={searchRef} placeholder={translateUI("Search menu…")} value={search} onChange={e => setSearch(e.target.value)} aria-label={translateUI("Search navigation")} /><kbd>/</kbd></div>
         <SidebarNavigation page={page} administrator={administrator} manageStore={manageStore} search={search} navigate={navigate} />
@@ -253,12 +273,12 @@ export default function RootApp({ administrator = false, signedIn = false, manag
         </div>
       </aside>
       <div className="main-shell">
-        <header className="topbar"><div className="topbar-left"><button className="mobile-toggle icon-button" onClick={() => setMobileNav(!mobileNav)} aria-label={translateUI("Toggle navigation")} aria-expanded={mobileNav}><Menu size={20} /></button>
+        <header className="topbar"><div className="topbar-left"><button ref={menuRef} aria-controls="panel-navigation" className="mobile-toggle icon-button" onClick={() => setMobileNav(!mobileNav)} aria-label={translateUI("Toggle navigation")} aria-expanded={mobileNav}><Menu size={20} /></button>
           <ServerPicker />
           </div>
-          <div className="topbar-right"><OperationModeControl mode={operationMode} version={modeVersion} onChange={(mode,version)=>{setOperationMode(mode);setModeVersion(version);}} /><LanguageSwitcher compact />{!administrator && <Button icon={Sparkles} onClick={() => setAiOpen(true)}>{translateUI("AI help")}</Button>}<IconButton icon={theme === 'light' ? Moon : Sun} label={translateUI("Toggle dark mode")} onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} /><IconButton icon={Bell} label={translateUI("Open activity log")} onClick={() => navigate('audit')} /><span className="top-divider" /><details className="account-control" onKeyDown={e=>{if(e.key==='Escape') e.currentTarget.removeAttribute('open');}} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.removeAttribute('open');}}><summary aria-label={translateUI("Account menu")}><ShieldCheck size={17}/><span>{translateUI(authenticated ? administrator ? "Manager" : "Owner" : "Preview")}</span><ChevronDown size={13}/></summary><div className="account-popover"><strong>{translateUI(authenticated ? administrator ? "Manager workspace" : "Owner workspace" : "Demo workspace")}</strong><p>{translateUI(administrator ? "Manage your assigned servers and customers." : "Manage servers, customers and panel settings.")}</p><button type="button" aria-label={translateUI("My account")} onClick={e => { e.currentTarget.closest("details")?.removeAttribute("open"); navigate("account"); }}><ShieldCheck size={16}/>{translateUI("My account")}</button>{!administrator && <button onClick={() => { navigate('team'); document.querySelector('.account-control')?.removeAttribute('open'); }}><Users size={16}/>{translateUI("Team & Resellers")}</button>}<button onClick={() => { navigate('audit'); document.querySelector('.account-control')?.removeAttribute('open'); }}><Activity size={16}/>{translateUI("Activity log")}</button><button onClick={() => { if(authenticated) void api('/logout','POST').then(()=>location.reload()).catch(e=>toast(e.message,true)); else location.assign('/sign-in'); }}><LogOut size={16}/>{translateUI(authenticated ? "Log out" : "Sign in")}</button></div></details></div>
+          <div className="topbar-right"><div className="workspace-preferences"><OperationModeControl mode={operationMode} version={modeVersion} onChange={(mode,version)=>{setOperationMode(mode);setModeVersion(version);}} /><LanguageSwitcher compact /></div>{!administrator && <Button className="ai-trigger" aria-label={translateUI("AI help")} icon={Sparkles} onClick={() => setAiOpen(true)}>{translateUI("AI help")}</Button>}<IconButton icon={theme === 'light' ? Moon : Sun} label={translateUI("Toggle dark mode")} onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} /><IconButton icon={Bell} label={translateUI("Open activity log")} onClick={() => navigate('audit')} /><span className="top-divider" /><details className="account-control" onKeyDown={e=>{if(e.key==='Escape') e.currentTarget.removeAttribute('open');}} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.removeAttribute('open');}}><summary aria-label={translateUI("Account menu")}><ShieldCheck size={17}/><span>{translateUI(authenticated ? administrator ? "Manager" : "Owner" : "Preview")}</span><ChevronDown size={13}/></summary><div className="account-popover"><strong>{translateUI(authenticated ? administrator ? "Manager workspace" : "Owner workspace" : "Demo workspace")}</strong><p>{translateUI(administrator ? "Manage your assigned servers and customers." : "Manage servers, customers and panel settings.")}</p><button type="button" aria-label={translateUI("My account")} onClick={e => { e.currentTarget.closest("details")?.removeAttribute("open"); navigate("account"); }}><ShieldCheck size={16}/>{translateUI("My account")}</button>{!administrator && <button onClick={() => { navigate('team'); document.querySelector('.account-control')?.removeAttribute('open'); }}><Users size={16}/>{translateUI("Team & Resellers")}</button>}<button onClick={() => { navigate('audit'); document.querySelector('.account-control')?.removeAttribute('open'); }}><Activity size={16}/>{translateUI("Activity log")}</button><button onClick={() => { if(authenticated) void api('/logout','POST').then(()=>location.reload()).catch(e=>toast(e.message,true)); else location.assign('/sign-in'); }}><LogOut size={16}/>{translateUI(authenticated ? "Log out" : "Sign in")}</button></div></details></div>
         </header>
-        <main id="main-content" tabIndex={-1}>
+        <main id="main-content" tabIndex={-1} aria-busy={opening}>
           {page !== "account" && modeError && <Notice tone="error">{modeError} <button className="text-link" onClick={()=>void loadMode()}>{translateUI("Retry")}</button></Notice>}
           {import.meta.env.DEV && demo && <div className="demo-banner"><FlaskConical size={16} /><span><strong>{translateUI("Demo workspace")}</strong><span>{translateUI("Explore with sample data. Changes stay in this preview.")}</span></span><button onClick={() => openConnect()}>{translateUI("Connect your first server ")}<Plus size={14} /></button></div>}
           {page !== "account" && !demo && !servers.length && <Notice>{translateUI("Connect your first VPS to start managing cores and customers. ")}<button className="text-link" onClick={() => openConnect()}>{translateUI("Add server")}</button></Notice>}
@@ -268,11 +288,15 @@ export default function RootApp({ administrator = false, signedIn = false, manag
             {' '}<button className="text-link" onClick={() => navigate('servers')}>{managedStatus.bound === 0 ? translateUI("Connect a VPS") : translateUI("Synchronization")}</button>
           </Notice>}
           {page !== "account" && !demo && managedStatus?.warning && <Notice tone="warning">{managedStatus.warning}</Notice>}
-          {operationMode === "manual" && server.id && !["launch", "domains", "servers", "account"].includes(page) && <Notice><span>{translateUI("Manual mode: edits stay saved here until you apply the batch. Refresh server reads the latest live information.")}</span> <Button icon={RefreshCw} busy={loading} onClick={()=>void refresh(true)}>{translateUI("Refresh server")}</Button><Button variant="primary" busy={syncBusy} disabled={!managedStatus || managedStatus.bound === 0} onClick={()=>void applyBatch()}>{translateUI("Apply saved batch")}</Button></Notice>}
+          {operationMode === "manual" && server.id && !["launch", "domains", "servers", "account"].includes(page) && <Notice><div className="manual-mode-banner"><span>{translateUI("Manual mode: edits stay saved here until you apply the batch. Refresh server reads the latest live information.")}</span> <Button icon={RefreshCw} busy={loading} onClick={()=>void refresh(true)}>{translateUI("Refresh server")}</Button><Button variant="primary" busy={syncBusy} disabled={!managedStatus || managedStatus.bound === 0} onClick={()=>void applyBatch()}>{translateUI("Apply saved batch")}</Button></div></Notice>}
           {page !== "account" && error && <Notice tone="error">{translateUI(error)} {lastUpdated > 0 && <span>{translateUI("Showing the last successful snapshot.")}</span>} <button className="text-link" onClick={() => void refresh()}>{translateUI("Retry")}</button></Notice>}
           {page === 'overview' && <details className="overview-operations"><summary>{translateUI("Server actions ")}<ChevronDown size={13} /></summary><div><Button icon={RefreshCw} onClick={() => void serviceAction('restart')}>{translateUI("Restart Xray")}</Button><Button icon={Activity} variant="ghost" onClick={() => void serviceAction('stop')}>{translateUI("Stop Xray")}</Button><Button icon={Terminal} variant="ghost" onClick={() => navigate('logs')}>{translateUI("Logs")}</Button><Button icon={Code2} variant="ghost" onClick={() => navigate('xray')}>{translateUI("Config")}</Button><Button icon={DatabaseBackup} variant="ghost" onClick={() => navigate('backups')}>{translateUI("Backup & restore")}</Button></div></details>}
           <FeatureGuide key={page} topic={page} />
-          <PageBoundary key={page + server.id}><Suspense fallback={<Notice>{translateUI("Opening this section…")}</Notice>}>{renderPage()}</Suspense></PageBoundary>
+          <Suspense fallback={<div className="section-loading" role="status">{translateUI("Opening this section…")}</div>}>
+            <PageBoundary key={page + server.id}>
+              <div className="panel-section">{renderPage()}</div>
+            </PageBoundary>
+          </Suspense>
           <footer className="page-footer"><span>{translateUI("BenX-UI · Built for the edge")}</span><span><ShieldCheck size={13} /> {import.meta.env.DEV && demo ? translateUI("Sample data · No live servers") : translateUI("Encrypted connections · HTTPS")}</span></footer>
         </main>
       </div>

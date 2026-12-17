@@ -6,6 +6,8 @@
 
 [فارسی](README.fa.md) · [Operator guide](docs/operator-guide.md) · [راهنمای همهٔ بخش‌ها](docs/operator-guide.fa.md) · [Installation](docs/easy-install.md) · [Cloudflare operations](docs/cloudflare.md)
 
+**[v0.9.0-preview.5](https://github.com/BenTheBuilder-BenX/BenX-UI/releases/tag/v0.9.0-preview.5)** · Create multi-server Telegram bundles, deliver QR codes after payment, and replace a failed server while preserving subscription links. This update also improves mobile sign-in, menus and page transitions. [Release notes](docs/release-2026-12-17.md)
+
 **[v0.9.0-preview.4](https://github.com/BenTheBuilder-BenX/BenX-UI/releases/tag/v0.9.0-preview.4)** · Customers can now rate their subscription and open the seller’s support or renewal link. Sellers can configure both links and see ratings in **Subscription settings**. [Subscription guide](docs/subscription-templates.md)
 
 **[v0.9.0-preview.3](https://github.com/BenTheBuilder-BenX/BenX-UI/releases/tag/v0.9.0-preview.3)** adds metered MasterDNS subscriptions, Telegram purchase delivery for DNS plans, and English and Persian guides inside the panel. [Release notes](docs/release-2026-11-22.md)
@@ -60,8 +62,9 @@ See [English setup](docs/easy-install.md), [فارسی](docs/guide.fa.md) and [V
 | Task | Walkthrough |
 | --- | --- |
 | Offer a limited-data DNS subscription | [Pair MasterDNS with private VLESS](docs/operator-guide.md#masterdns) · [Create the external A/AAAA and NS records](docs/operator-guide.md#dns) |
-| Sell and deliver a plan in Telegram | [Configure the bot, payments and order recovery](docs/operator-guide.md#telegram) · [Build the service](docs/operator-guide.md#services) |
+| Sell bundles in Telegram | [Set up Stars, receipt review and private QR delivery](docs/operator-guide.md#telegram) · [Group inbounds into services](docs/operator-guide.md#services) |
 | Connect a VPN client or link two VPSs | [Native client setup](docs/operator-guide.md#native) · [Compare the five tunnels](docs/operator-guide.md#tunneling) |
+| Migrate a panel, run two native endpoints, or replace a failed VPS | [Recovery and failover](docs/operator-guide.md#servers) |
 | Run the panel day to day | [Team access](docs/operator-guide.md#team) · [Customer management](docs/operator-guide.md#clients) · [Subscription links](docs/operator-guide.md#subscriptions) · [All sections](docs/operator-guide.md) |
 
 ## Features and known limits
@@ -71,13 +74,20 @@ See [English setup](docs/easy-install.md), [فارسی](docs/guide.fa.md) and [V
 - Reviewed WireGuard, SSH direct/reverse and FRP TLS/WSS tunnels, with separate status/traffic checks and cleanup.
 - Supported 3X-UI compatibility, portable saved profiles, standby and recovery workflows.
 - Optional owner-only DNS-only A/AAAA records and Worker custom domains, with your own scoped token and signed previews.
-- Optional Telegram shop, Stars and seller-reviewed transfers; actual payments need live acceptance. Optional AI assistance needs your own provider configuration.
+- Telegram bundles support up to eight servers with independent quotas and expiry dates. Confirmed Stars payments and approved receipts trigger client creation, private links and QR delivery. The runtime tests simulate Telegram and server responses. [Telegram requires Stars for digital services sold in bots](https://core.telegram.org/bots/payments-stars).
+- Optional AI assistance needs your own provider configuration.
 
-Standalone sing-box/Hysteria 2 provisioning, general native IP/HWID enforcement, arbitrary panel conversion, automatic outbound logical-ID replacement, complete OS cloning and native online presence are not implemented. Quotas/first-use expiry require a measured adapter. Standalone MasterDnsVPN is unmetered; its shared VLESS backend counts inner payload, excluding DNS overhead/retransmissions.
+Standalone sing-box/Hysteria 2 provisioning, general native IP/HWID enforcement, arbitrary panel conversion, complete OS cloning and native online presence are not implemented. Quotas/first-use expiry require a measured adapter. Standalone MasterDnsVPN is unmetered; its shared VLESS backend counts inner payload, excluding DNS overhead/retransmissions.
 
 Agents poll every three seconds by default. The 25-second response deadline can leave an uncertain outcome; inspect actual state before retrying privileged work. Automatic SSH installation requires your own HTTPS relay; direct native enrollment does not. The installer targets Debian 12/13 or Ubuntu 24.04/26.04, x86-64/ARM64, systemd and working HTTPS. Firewall, forwarding, NAT and actual client traffic remain host acceptance tasks.
 
 Read [feature coverage](docs/feature-matrix.md), [release acceptance](docs/release-acceptance.md) and [capacity guidance](docs/cloudflare.md).
+
+## Server recovery and availability
+
+On the original saved server choose **Replace** to stage a private outbound installer or SSH restoration. Verify the candidate before switching. The Worker retains the logical server, customer identities and subscription URLs. Preserve D1 and the installation encryption key. An unreachable old VPS still needs shutdown through its provider.
+
+For two synchronized native endpoints choose **Failover & backups**. Once both revisions are verified, refresh the original subscription. [Mihomo fallback](https://wiki.metacubex.one/en/config/proxy-groups/fallback/) checks endpoints in order, [load balancing](https://wiki.metacubex.one/en/config/proxy-groups/load-balance/) uses round-robin and [sing-box URLTest](https://sing-box.sagernet.org/configuration/outbound/urltest/) chooses a responsive endpoint. The app probes `https://www.gstatic.com/generate_204` through the proxies. Verify that URL works from both servers. Other clients can require manual selection. Existing connections must reconnect. Usage and first-use deadlines are local to each node.
 
 ## Develop and verify
 

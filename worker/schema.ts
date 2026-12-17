@@ -25,13 +25,14 @@ async function migrate(env: Env) {
     // Re-read after acquiring the cross-isolate lease. Each file and its marker
     // commit in one D1 transaction, so an interrupted ALTER is never replayed.
     const applied = new Set((await env.DB.prepare('SELECT name FROM d1_migrations').all<{ name: string }>()).results.map(r => r.name));
-    let operations = 4, sinceRenewal = 4, renewedAt = Date.now();
+    let operations = 4, sinceRenewal = 0, renewedAt = Date.now();
     for (const migration of migrations) {
       if (applied.has(migration.name)) continue;
       // Leave room for the caller and cleanup within the Free plan's 50 D1
       // binding calls. Completed files resume automatically on the next request.
-      if (operations + 2 > 39) throw new HttpError(503, 'Database setup is finishing. Please refresh in a few seconds.');
-      if (sinceRenewal >= 4 || Date.now() - renewedAt >= 30000) {
+      const needsRenewal = sinceRenewal >= 4 || Date.now() - renewedAt >= 30000;
+      if (operations + 1 + Number(needsRenewal) > 39) throw new HttpError(503, 'Database setup is finishing. Please refresh in a few seconds.');
+      if (needsRenewal) {
         const renewed = await env.DB.prepare('UPDATE benx_schema_lock SET lease_until=? WHERE id=1 AND token=? AND lease_until>? RETURNING token').bind(Date.now() + 120000, token, Date.now()).first();
         operations++; sinceRenewal = 0; renewedAt = Date.now();
         if (!renewed) throw new HttpError(503, 'Database setup lease changed. Retry shortly.');

@@ -1,0 +1,51 @@
+.store-editor .editor-fieldset, .store-editor .field, .store-editor .form-grid, .store-editor .store-product { min-width: 0; }
+.store-editor .store-section-head, .store-editor .store-connect-row, .store-editor .row-actions { flex-wrap: wrap; }
+.store-editor .store-section-head > div:first-child { flex: 1 1 180px; }
+.store-editor .store-section-head p { line-height: 1.65; }
+.store-editor .store-section-head h3, .store-editor .store-intro h3 { margin: 0; }
+.store-editor .store-intro p { line-height: 1.65; }
+.store-editor .store-product .store-section-head { flex-wrap: nowrap; }
+.store-editor .store-product .switch, .bundle-check .switch { flex-shrink: 0; }
+.bundle-card, .store-order { min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--card); }
+.bundle-card > summary { display: flex; gap: 12px; align-items: center; padding: 16px; cursor: pointer; list-style: none; }
+.bundle-card > summary::-webkit-details-marker { display: none; }
+.bundle-card > summary > div { flex: 1; min-width: 0; display: grid; gap: 5px; }
+.bundle-card > summary strong, .bundle-line strong { font-size: 13px; overflow-wrap: anywhere; }
+.bundle-card > summary .store-icon { width: 38px; height: 38px; border-radius: 10px; }
+.bundle-card[open] > summary { border-bottom: 1px solid var(--border); }
+.bundle-card[open] > summary > svg { transform: rotate(180deg); }
+.bundle-body, .bundle-group, .store-order { display: grid; grid-template-columns: minmax(0, 1fr); gap: 15px; padding: 16px; }
+.bundle-group { background: var(--hover); border: 1px solid var(--border); border-radius: 10px; gap: 13px; }
+.bundle-line, .bundle-line strong, .bundle-check, .bundle-formats, .bundle-inbounds label { display: flex; align-items: center; gap: 8px; }
+.bundle-line { flex-wrap: wrap; justify-content: space-between; font-size: 12px; }
+.bundle-check, .bundle-inbounds label { font-size: 12px; cursor: pointer; line-height: 1.6; }
+.bundle-check input, .bundle-inbounds input { width: 16px; height: 16px; flex-shrink: 0; margin: 0; accent-color: var(--blue); }
+.bundle-inbounds { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); gap: 7px; max-height: 250px; overflow: auto; }
+.bundle-inbounds label { background: var(--card); padding: 10px; border-radius: 8px; border: 1px solid var(--border); }
+.bundle-inbounds label:has(input:checked) { border-color: color-mix(in srgb,var(--blue) 40%,var(--border)); background: var(--blue-soft); }
+.bundle-inbounds label > span:not(.badge) { display: grid; flex: 1; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.bundle-card small, .store-order small:not(.red-text) { font-size: 11px; color: var(--muted); line-height: 1.65; overflow-wrap: anywhere; }
+.bundle-formats svg { color: var(--blue); flex-shrink: 0; }
+.store-order { gap: 8px; }
+.store-order .row-actions:empty { display: none; }
+.store-order .row-actions { justify-content: flex-start; }
+.store-preview-wrap, .store-phone-header > div, .store-phone, .store-chat-buttons button { min-width: 0; overflow-wrap: anywhere; }
+.store-preview-wrap { max-height: calc(100dvh - 60px); overflow-y: auto; }
+.store-editor .bundle-body .form-grid { grid-template-columns: repeat(auto-fit,minmax(min(100%,175px),1fr)); gap: 13px; }
+@media (max-width: 1100px) {
+  .store-preview-wrap { max-height: none; }
+}
+@media (max-width: 600px) {
+  .store-layout { grid-template-columns: minmax(0,1fr); }
+  .store-editor { padding: 0 12px 16px; }
+  .store-editor > .tabs { margin: 0 -12px 18px; padding: 0 12px; }
+  .bundle-body, .bundle-group, .bundle-card > summary, .store-order, .store-editor .store-product { padding: 12px; }
+  .bundle-card > summary { gap: 7px; }
+  .bundle-card > summary .store-icon { display: none; }
+  .store-editor .store-button-editor { grid-template-columns: 1fr auto; }
+  .store-editor .store-button-editor > :first-child { grid-column: 1/-1; }
+  .store-editor .store-intro { align-items: flex-start; }
+  .store-editor .store-intro .store-icon { width: 35px; height: 35px; }
+  .store-editor .store-section-head .bundle-line { width: 100%; }
+  .modal:has(.store-receipt) .modal-footer { flex-wrap: wrap; }
+}

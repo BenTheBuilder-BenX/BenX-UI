@@ -86,7 +86,8 @@ export async function callRemote(server: StoredServer, env: Env, input: RemoteRe
   if (server.url.startsWith('agent://')) {
     if (server.kind !== 'server' || upload || operation.encoding === 'multipart/form-data') throw new HttpError(400, 'Outbound agents support native JSON operations only.');
     if (input.path === '/benx/v1/setup' && input.method === 'POST' && input.body?.panel === '3x-ui') throw new HttpError(400, 'Outbound mode manages native cores. Optional private panel installation requires the SSH bridge.');
-    return outboundRequest(server.id, env, input);
+    // The physical agent keeps polling its installation ID after logical cutover.
+    return outboundRequest(new URL(server.url).hostname, env, input);
   }
   if (server.url.startsWith('ssh://')) {
     const credentials = await decrypt<Credentials>(server.credentials, env.ENCRYPTION_KEY);

@@ -83,7 +83,7 @@ export async function validateServer(input: ServerInput, env: Env, previous?: St
 }
 async function getServer(env: Env, id: string) {
   const server = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first<StoredServer>();
-  if (!server) throw new HttpError(404, 'Server connection not found.');
+  if (!server || server.is_candidate) throw new HttpError(404, 'Server connection not found.');
   return server;
 }
 async function login(request: Request, env: Env) {
@@ -183,13 +183,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (url.pathname === '/api/profiles') { const response = await profileRoute(request, env); await audit(env, actor, null, 'Created saved server profile', response.ok); return response; }
   if (url.pathname === '/api/fleet/inbounds') { const response = await fleetInbound(request, env, ctx); await audit(env, actor, null, 'Saved multi-server inbound deployment', response.ok); return response; }
   if (url.pathname.startsWith('/api/bootstrap')) { const response = await bootstrapRoute(request, env); if (request.method !== 'GET') await audit(env, actor, null, 'SSH server setup action', response.ok); return response; }
-  if (url.pathname === '/api/store' || url.pathname.startsWith('/api/store/')) { const response = await storeAdmin(request, env); if (request.method !== 'GET') await audit(env, actor, null, `${request.method} Telegram store action`, true); return response; }
+  if (url.pathname === '/api/store' || url.pathname.startsWith('/api/store/')) { const response = await storeAdmin(request, env, 'panel: ' + actor); if (request.method !== 'GET') await audit(env, actor, null, `${request.method} Telegram store action`, true); return response; }
   if (url.pathname === '/api/providers/vpnjantit' && request.method === 'GET') return discoverLocations();
   if (/^\/api\/tunnels(?:\/[a-f0-9-]{36})?$/.test(url.pathname)) { const response = await tunnelsRoute(request, env, id => canUseServer(identity, id)); if (request.method !== 'GET') await audit(env, actor, null, `${request.method} tunnel configuration`, true); return response; }
 
   if (url.pathname === '/api/audit' && request.method === 'GET') return json((await env.DB.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 200').all<{ server_id: string | null }>()).results.filter(r => identity.role === 'root' || r.server_id && canUseServer(identity, r.server_id)));
   if (url.pathname === '/api/servers' && request.method === 'GET') {
-    const result = await env.DB.prepare(`SELECT s.id, s.name, s.url, s.version, s.kind, s.auth, s.location, s.subscription_url, s.enabled, s.created_at, s.parent_id,
+    const result = await env.DB.prepare(`SELECT s.id, s.name, s.url, s.public_host, (SELECT source_id FROM standby_copies WHERE target_id=s.id AND enabled=1 AND mode!='cold') AS replica_of, s.version, s.kind, s.auth, s.location, s.subscription_url, s.enabled, s.created_at, s.parent_id,
       CASE WHEN m.server_id IS NULL THEN 0 ELSE 1 END AS managed,m.bound,m.phase AS sync_phase,m.revision AS desired_revision,m.applied_revision,
       h.online, h.latency, h.timestamp AS last_checked FROM servers s LEFT JOIN health h ON h.id =
       (SELECT id FROM health WHERE server_id = s.id ORDER BY timestamp DESC LIMIT 1) LEFT JOIN managed_state m ON m.server_id=s.id WHERE s.is_candidate=0 AND NOT EXISTS(SELECT 1 FROM servers parent WHERE parent.id=s.parent_id AND parent.is_candidate=1) AND NOT EXISTS(SELECT 1 FROM replacements r WHERE r.candidate_id=s.id) AND NOT EXISTS(SELECT 1 FROM replacements r WHERE r.candidate_id=s.parent_id) ORDER BY s.created_at`).all();
@@ -221,6 +221,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (!match) throw new HttpError(404, 'API endpoint not found.');
   const server = await getServer(env, match[1]);
   const route = match[2];
+  if (['replacement', 'standbys'].includes(route) && identity.role !== 'root') throw new HttpError(403, 'Only the owner can manage server recovery.');
   if (route === 'dashboard') return dashboard(request, env, server, ctx);
   if (route === 'standbys') { const response = await standbyRoute(request, env, server, ctx); if (request.method !== 'GET') await audit(env, actor, server.id, 'Changed approved standby copy', response.ok); return response; }
   if (route === 'subscription-settings') return subscriptionSettings(request, env, 'server', server.id);
@@ -237,6 +238,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
     return json({ success: true });
   }
   if (!route && request.method === 'DELETE') {
+    if (await env.DB.prepare("SELECT target_id FROM standby_copies WHERE (source_id=? OR target_id=?) AND enabled=1").bind(server.id, server.id).first()) throw new HttpError(409, 'Stop active copies before deleting this server. Replace the server to preserve customer links.');
     if (await env.DB.prepare("SELECT server_id FROM replacements WHERE (server_id=? OR server_id=?) AND state NOT IN ('completed','cancelled')").bind(server.id, server.parent_id || server.id).first()) throw new HttpError(409, 'Finish the active replacement before deleting this server.');
     const linked = await env.DB.prepare("SELECT COUNT(*) AS n FROM tunnels WHERE (source_id=? OR target_id=?) AND state!='removed'").bind(server.id, server.id).first<{ n: number }>();
     if (await env.DB.prepare("SELECT id FROM tunnel_tests WHERE (source_id=? OR target_id=?) AND state NOT IN ('completed','cancelled')").bind(server.id, server.id).first()) throw new HttpError(409, 'Finish tunnel comparison and cleanup before deleting this server.');
@@ -354,7 +356,7 @@ export default {
     ctx.waitUntil(refreshUsageFleet(env).catch(() => { console.error(JSON.stringify({event:'usage_refresh_error'})); }));
     ctx.waitUntil(resumeBootstraps(env).catch(() => { console.error(JSON.stringify({ event: 'bootstrap_poll_error' })); }));
     ctx.waitUntil(reconcileFleet(env).catch(() => { console.error(JSON.stringify({ event: 'configuration_sync_error' })); }));
-    ctx.waitUntil((async () => { if (await operationMode(env) === 'automatic') await reconcileStandbys(env); })().catch(() => { console.error(JSON.stringify({ event: 'standby_sync_error' })); }));
+    ctx.waitUntil(reconcileStandbys(env, true).catch(() => { console.error(JSON.stringify({ event: 'standby_sync_error' })); }));
     ctx.waitUntil(resumeReplacements(env).catch(() => { console.error(JSON.stringify({ event: 'replacement_sync_error' })); }));
     ctx.waitUntil(reconcileTunnels(env).catch(() => { console.error(JSON.stringify({ event: 'tunnel_sync_error' })); }));
     ctx.waitUntil(resumeTunnelTests(env).catch(() => { console.error(JSON.stringify({ event: 'tunnel_test_error' })); }));
@@ -373,6 +375,7 @@ export default {
         env.DB.prepare('DELETE FROM health WHERE timestamp < ?').bind(Date.now() - 7 * 86400000),
         env.DB.prepare('DELETE FROM audit WHERE timestamp < ?').bind(Date.now() - 90 * 86400000),
         env.DB.prepare('DELETE FROM login_limits WHERE expires < ?').bind(Date.now()),
+        env.DB.prepare('DELETE FROM import_previews WHERE expires_at<?').bind(Date.now()),
         env.DB.prepare('DELETE FROM agent_commands WHERE created_at < ?').bind(Date.now() - 86400000),
       ]);
     })());

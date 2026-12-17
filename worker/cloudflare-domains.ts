@@ -10,7 +10,7 @@ const configured = (env: Env) => Boolean(env.CF_API_TOKEN && /^[a-f0-9]{32}$/.te
 async function cf<T>(env: Env, path: string, method = 'GET', body?: unknown): Promise<{ result: T; result_info?: { total_pages?: number } }> {
   if (!configured(env)) throw new HttpError(503, 'Optional Cloudflare integration is not configured. Use the manual DNS instructions.');
   let response: Response;
-  try { response = await fetch(`https://api.cloudflare.com/client/v4${path}`, { method, redirect: 'error', signal: AbortSignal.timeout(12000), headers: { Authorization: `Bearer ${env.CF_API_TOKEN}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) }); }
+  try { response = await fetch(`https://api.cloudflare.com/client/v4${path}`, { method, redirect: 'manual', signal: AbortSignal.timeout(12000), headers: { Authorization: `Bearer ${env.CF_API_TOKEN}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) }); if (response.status >= 300 && response.status < 400) throw new Error(); }
   catch { throw new HttpError(502, 'Cloudflare did not confirm this request. Check its dashboard before retrying a change.'); }
   const data = await response.json() as { success: boolean; result: T; result_info?: { total_pages?: number }; errors?: { code: number }[] };
   if (!response.ok || !data.success) throw new HttpError(502, `Cloudflare rejected the request (${data.errors?.[0]?.code ?? response.status}). Check account, zone and token permissions.`);
